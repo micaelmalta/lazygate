@@ -83,8 +83,9 @@ beforeAll(async () => {
         maxInputBytes: 4,
         tools: {
           "jira.search": { mode: "prune", removeNulls: true },
-          "jira.jira_probe": { mode: "prune", maxTokens: 1 },
-          "jira.jira_echo": { mode: "adaptive", candidates: [{ mode: "prune" }], maxTokens: 1 },
+          "jira.jira_probe": { mode: "prune" },
+          "jira.jira_echo": { mode: "adaptive", candidates: [{ mode: "prune" }] },
+          "jira.jira_bulk": { mode: "prune", maxTokens: 1 },
         },
       },
       servers: {
@@ -489,6 +490,7 @@ describe("status and activity", () => {
     await call(client, "activate_server", { server_name: "jira" });
     await call(client, "call_tool", { server: "jira", tool: "jira_probe", args: {} });
     await call(client, "call_tool", { server: "jira", tool: "jira_echo", args: {} });
+    await call(client, "call_tool", { server: "jira", tool: "jira_bulk", args: {} });
     // Homepage dashboard is always self-scoped — even for admins without all=1.
     const mine = await ui("GET", "/ui/api/dashboard", alice);
     expect(mine.status).toBe(200);
@@ -505,7 +507,7 @@ describe("status and activity", () => {
     expect(mine.json.usage.averageOptimizationDurationMs).toEqual(expect.any(Number));
 
     const optimizationEvent = (await ui("GET", "/ui/api/audit?limit=500", alice)).json.events.find(
-      (e: any) => e.tool === "call_tool" && e.target === "jira_probe" && e.optimizationMode === "prune"
+      (e: any) => e.tool === "call_tool" && e.target === "jira_bulk" && e.optimizationMode === "prune"
     );
     expect(optimizationEvent).toMatchObject({
       optimizationFallback: true,
@@ -517,8 +519,9 @@ describe("status and activity", () => {
       (e: any) => e.tool === "call_tool" && e.target === "jira_echo" && e.optimizationMode === "adaptive"
     );
     expect(adaptiveEvent.optimizationSelectedMode).toBe("off");
-    expect(mine.json.usage.optimizationSelectedModes).toEqual({ off: 1 });
-    expect(mine.json.usage.byTool.find((tool: any) => tool.key === "jira/jira_echo").optimizationSelectedModes).toEqual({ off: 1 });
+    // Earlier tests in this file also make direct echo calls as alice, so assert only the selections made.
+    expect(Object.keys(mine.json.usage.optimizationSelectedModes)).toEqual(["off"]);
+    expect(Object.keys(mine.json.usage.byTool.find((tool: any) => tool.key === "jira/jira_echo").optimizationSelectedModes)).toEqual(["off"]);
 
     const adminSelf = await ui("GET", "/ui/api/dashboard", admin);
     expect(adminSelf.json.scope).toBe("self");
@@ -1065,8 +1068,9 @@ describe("servers (admin)", () => {
       maxInputBytes: 4,
       tools: {
         "jira.search": { mode: "prune", removeNulls: true },
-        "jira.jira_probe": { mode: "prune", maxTokens: 1 },
-        "jira.jira_echo": { mode: "adaptive", candidates: [{ mode: "prune" }], maxTokens: 1 },
+        "jira.jira_probe": { mode: "prune" },
+        "jira.jira_echo": { mode: "adaptive", candidates: [{ mode: "prune" }] },
+        "jira.jira_bulk": { mode: "prune", maxTokens: 1 },
       },
     });
     expect(onDisk.servers.plain.groups).toEqual(["sre"]);
