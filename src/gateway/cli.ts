@@ -18,7 +18,19 @@ import { loadTokenizer, parseTokenizerFlag } from "../tokenizers.js";
 
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name);
-  return i !== -1 ? args[i + 1] : undefined;
+  if (i === -1) return undefined;
+  const val = args[i + 1];
+  if (val === undefined || val.startsWith("--")) {
+    throw new Error(`${name} requires a value`);
+  }
+  return val;
+}
+function nonNegInt(args: string[], name: string, fallback: number): number {
+  const raw = flag(args, name);
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) throw new Error(`${name} must be a non-negative integer`);
+  return n;
 }
 const has = (args: string[], name: string) => args.includes(name);
 
@@ -61,8 +73,14 @@ async function serve(args: string[]): Promise<void> {
     throw new Error("No access tokens yet. Create one first:  lazygate token create --user <you> [--groups eng,sre]");
   }
 
-  const idleMin = Number(flag(args, "--idle-timeout-min") ?? 30);
-  const serverIdleTtlMin = Number(flag(args, "--server-idle-ttl-min") ?? 20);
+  const idleMin = nonNegInt(args, "--idle-timeout-min", 30);
+  const serverIdleTtlMin = nonNegInt(args, "--server-idle-ttl-min", 20);
+  const maxActiveServers = nonNegInt(args, "--max-active-servers", 8);
+  const maxActiveTools = nonNegInt(args, "--max-active-tools", 64);
+  const maxSessions = nonNegInt(args, "--max-sessions", 100);
+  const maxSessionsPerUser = nonNegInt(args, "--max-sessions-per-user", 10);
+  const maxTotalChildren = nonNegInt(args, "--max-total-children", 64);
+  const trustedProxies = (flag(args, "--trust-proxy") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   const allowedHosts = (flag(args, "--allowed-host") ?? "").split(",").filter(Boolean);
 
   const registry = loadRegistry(args);
@@ -81,9 +99,12 @@ async function serve(args: string[]): Promise<void> {
     port,
     idleMs: idleMin * 60_000,
     serverIdleTtlMs: serverIdleTtlMin * 60_000,
-    maxActiveServers: Number(flag(args, "--max-active-servers") ?? 8),
-    maxActiveTools: Number(flag(args, "--max-active-tools") ?? 64),
-    maxSessions: Number(flag(args, "--max-sessions") ?? 100),
+    maxActiveServers,
+    maxActiveTools,
+    maxSessions,
+    maxSessionsPerUser,
+    maxTotalChildren,
+    trustedProxies,
     allowedHosts,
     publicUrl: flag(args, "--public-url"),
     stdioCommandAllowlist,

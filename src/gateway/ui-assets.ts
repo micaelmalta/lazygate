@@ -1029,9 +1029,14 @@ export const UI_JS = String.raw`(function () {
       if (existing) {
         if (existing.transport === "http") url.value = existing.target || "";
         else {
-          var parts = (existing.target || "").split(" ");
-          command.value = parts[0] || "";
-          args.value = parts.slice(1).join(" ");
+          if (typeof existing.command === "string") {
+            command.value = existing.command;
+            args.value = Array.isArray(existing.args) ? existing.args.map(function (x) { return JSON.stringify(x); }).join(" ") : "";
+          } else {
+            var parts = (existing.target || "").split(" ");
+            command.value = parts[0] || "";
+            args.value = parts.slice(1).join(" ");
+          }
           command.disabled = !canSetCommand;
           args.disabled = !canSetCommand;
         }
@@ -1104,7 +1109,17 @@ export const UI_JS = String.raw`(function () {
           if (transport.value === "http") payload.url = url.value.trim();
           else if (canSetCommand) {
             payload.command = command.value.trim();
-            payload.args = args.value.trim() ? args.value.trim().split(/\s+/) : [];
+            var rawArgs = args.value.trim();
+            if (!rawArgs) payload.args = [];
+            else {
+              var parsedArgs = rawArgs.match(/"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|\S+/g) || [];
+              payload.args = parsedArgs.map(function (tok) {
+                if ((tok[0] === '"' && tok[tok.length - 1] === '"') || (tok[0] === "'" && tok[tok.length - 1] === "'")) {
+                  return tok.slice(1, -1).replace(/\\(.)/g, "$1");
+                }
+                return tok;
+              });
+            }
           } else if (isNew) {
             return Promise.reject(new Error("Stdio servers need LAZYGATE_ALLOWED_COMMANDS, or pick HTTP transport"));
           }
@@ -1249,6 +1264,7 @@ export const UI_JS = String.raw`(function () {
           var hints = [];
           if (s.disabled) hints.push(h("span", { class: "hint bad" }, "disabled"));
           else if (s.installed) hints.push(s.available ? h("span", { class: "hint good" }, "installed") : h("span", { class: "hint bad" }, "file missing"));
+          if (s.changed) hints.push(h("span", { class: "hint warn" }, "body changed"));
           var actions = h("div", { class: "item-actions" });
           if (!adminCatalog) {
             actions.appendChild(h("button", {
@@ -1259,6 +1275,11 @@ export const UI_JS = String.raw`(function () {
               })
             }, s.installed ? "Remove" : "Install"));
           } else {
+            if (s.changed) {
+              actions.appendChild(h("button", { class: "link", type: "button", onclick: guard(flash, function () {
+                return api("POST", "skills/" + encodeURIComponent(s.name) + "/ack-hash", {}).then(reload);
+              }) }, "Acknowledge"));
+            }
             actions.appendChild(h("button", { class: "link", type: "button", onclick: guard(flash, function () {
               return api("PUT", "skills/" + encodeURIComponent(s.name), { disabled: !s.disabled }).then(reload);
             }) }, s.disabled ? "Enable" : "Disable"));
@@ -1388,7 +1409,9 @@ export const UI_JS = String.raw`(function () {
             c.oauthConnected ? h("span", { class: "good" }, "connected") : h("span", { class: "bad" }, "not connected"),
             h("button", { class: "btn accent", type: "button", onclick: guard(obox, function () {
               return api("POST", "connections/" + encodeURIComponent(c.server) + "/oauth", {}).then(function (r) {
-                window.location.href = r.authorizationUrl;
+                var target = new URL(r.authorizationUrl, window.location.origin);
+                if (target.origin !== window.location.origin) throw new Error("Refusing off-origin OAuth redirect");
+                window.location.href = target.href;
               });
             }) }, c.oauthConnected ? "Reconnect" : "Connect"),
             c.oauthConnected ? h("button", { class: "btn danger", type: "button", onclick: guard(obox, function () {
@@ -1425,6 +1448,9 @@ export const UI_JS = String.raw`(function () {
     var auto = h("input", { type: "checkbox", checked: true });
     var status = h("span", { class: "muted" });
     var statsEl = h("div", { class: "stats" });
+    var llmStatsEl = h("div", { class: "stats" });
+    var llmModelsOut = h("div");
+    var llmCard = null;
     var serversOut = h("div");
     var toolsOut = h("div");
     var usersOut = h("div");
@@ -1501,6 +1527,32 @@ export const UI_JS = String.raw`(function () {
           ". Token figures use the configured estimator (default ≈4 chars/token); optimization time measures transformation and output-budget work. Fallbacks retain the original response; incomplete results omit source information.")
         : "No MCP tool calls in the recent audit window yet.";
 
+      var llm = u.llm || { calls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedTokens: 0, cacheHitRate: 0, byModel: [] };
+      clear(llmStatsEl);
+      llmStatsEl.appendChild(stat("LLM calls", fmtCount(llm.calls)));
+      llmStatsEl.appendChild(stat("Total tokens", fmtCount(llm.totalTokens)));
+      llmStatsEl.appendChild(stat("Input tokens", fmtCount(llm.inputTokens)));
+      llmStatsEl.appendChild(stat("Output tokens", fmtCount(llm.outputTokens)));
+      llmStatsEl.appendChild(stat("Cached tokens", fmtCount(llm.cachedTokens), llm.cachedTokens ? "good" : null));
+      llmStatsEl.appendChild(stat("Cache hit rate", llm.inputTokens ? llm.cacheHitRate + "%" : "—", llm.cachedTokens ? "good" : null));
+      clear(llmModelsOut);
+      llmModelsOut.appendChild(table(
+        ["Model", "Calls", "Input", "Output", "Total", "Cached", "Cache %"],
+        (llm.byModel || []).map(function (m) {
+          return [
+            h("code", null, m.model),
+            String(m.calls),
+            fmtCount(m.inputTokens),
+            fmtCount(m.outputTokens),
+            fmtCount(m.totalTokens),
+            fmtCount(m.cachedTokens),
+            m.inputTokens ? m.cacheHitRate + "%" : "—"
+          ];
+        }),
+        "No LLM gateway calls in this window yet."
+      ));
+      if (llmCard) llmCard.style.display = llm.calls ? "" : "none";
+
       clear(serversOut);
       serversOut.appendChild(table(["Server", "Calls", "Used", "Saved", "↓", "Optimizer calls", "Adaptive selections", "Fallbacks", "Incomplete", "Avg time"], bucketRows(u.byServer), "No server traffic yet."));
       clear(toolsOut);
@@ -1540,6 +1592,13 @@ export const UI_JS = String.raw`(function () {
           status),
         statsEl,
         rangeEl));
+      llmCard = h("div", { class: "card" },
+        h("h2", null, "LLM gateway"),
+        h("p", { class: "muted" }, "Model-reported token usage and prompt cache hits across /v1/responses calls in this audit window."),
+        llmStatsEl,
+        llmModelsOut);
+      llmCard.style.display = "none";
+      root.appendChild(llmCard);
       root.appendChild(h("div", { class: "card" }, h("h2", null, "Top servers"), serversOut));
       root.appendChild(h("div", { class: "card" }, h("h2", null, "Top tools"), toolsOut));
       root.appendChild(h("div", { class: "card" },
@@ -1639,7 +1698,12 @@ export const UI_JS = String.raw`(function () {
                 class: e.savedTokens > 0 ? "good" : "muted",
                 title: fmtCount(e.originalTokens) + " → " + fmtCount(e.optimizedTokens) + " estimated tokens"
               }, fmtCount(e.savedTokens))
-            : "—"
+            : (e.llmTotalTokens != null || e.llmInputTokens != null
+                ? h("span", {
+                    class: e.llmCachedTokens > 0 ? "good" : "muted",
+                    title: "in " + fmtCount(e.llmInputTokens || 0) + " · out " + fmtCount(e.llmOutputTokens || 0) + (e.llmCachedTokens ? " · cached " + fmtCount(e.llmCachedTokens) : "")
+                  }, fmtCount(e.llmTotalTokens != null ? e.llmTotalTokens : (e.llmInputTokens || 0) + (e.llmOutputTokens || 0)) + (e.llmCachedTokens ? " (" + fmtCount(e.llmCachedTokens) + " cached)" : ""))
+                : "—")
         ];
       });
       clear(out);
@@ -1739,7 +1803,7 @@ export const UI_JS = String.raw`(function () {
             pills(t.groups), ago(t.createdAt), t.expiresAt ? new Date(t.expiresAt).toLocaleDateString() : "never",
             h("button", { class: "btn danger", onclick: guard(rbox, function () {
               if (!confirm("Revoke token " + t.id + " for " + t.user + "?")) return Promise.resolve();
-              return api("DELETE", "tokens/" + t.id).then(function () { tokensView(root); });
+              return api("DELETE", "tokens/" + encodeURIComponent(t.id)).then(function () { tokensView(root); });
             }) }, "Revoke")];
         }), "No tokens.")));
     }).catch(function (e) { show(root, notice("error", e.message)); });

@@ -19,6 +19,7 @@ import {
   RunChainSchema,
 } from "./meta-tools.js";
 import { formatSkillUri, parseSkillUri } from "./skill-router.js";
+import { sha256Hex } from "./skill-hashes.js";
 import { composePrompt, type SecretLookup } from "./prompt-compose.js";
 import { bareToolName, parseNamespacedTool } from "./tool-names.js";
 import { LOG_PREFIX } from "./version.js";
@@ -76,6 +77,8 @@ export interface BrokerAccess {
   onNestedCall?(e: { server: string; tool: string; ok: boolean; ms: number; error?: string }): void;
   /** Register secret values substituted into a composed skill prompt so output can be redacted. */
   onSecrets?(values: string[]): void;
+  /** Redact secrets from an upstream tool result before returning or feeding into run_chain. */
+  redactResult?<T>(result: T): T;
 }
 
 export interface BrokerDeps {
@@ -470,7 +473,7 @@ export function createBroker({
       const saved = metrics.originalTokens - contentTokens;
       if (saved < Math.max(MIN_NET_SAVINGS_TOKENS, metrics.originalTokens * 0.1)) {
         if (requestedFields !== undefined && saved > 0 && metrics.originalTokens <= TINY_RESULT_TOKENS) {
-          optimizedResult = bare as ToolResult;
+          optimizedResult = (result._meta !== undefined ? { ...bare, _meta: result._meta } : bare) as ToolResult;
           metrics = {
             ...metrics,
             optimizedTokens: contentTokens,
@@ -641,7 +644,8 @@ export function createBroker({
       report(false, msg);
       return { value: { error: msg }, failed: true };
     }
-    const converted = toScriptResult(raw as { content?: unknown[]; isError?: boolean });
+    const safeRaw = access?.redactResult ? access.redactResult(raw) : raw;
+    const converted = toScriptResult(safeRaw as { content?: unknown[]; isError?: boolean });
     report(!("failed" in converted));
     return { value: converted.value, failed: "failed" in converted };
   }
@@ -654,6 +658,8 @@ export function createBroker({
       name: t.name,
       description: `[${t.serverName}]${annotationTags(t.annotations).length ? ` (${annotationTags(t.annotations).join(", ")})` : ""} ${t.description}`,
       inputSchema: t.inputSchema,
+      ...(t.annotations ? { annotations: t.annotations } : {}),
+      ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
     }));
     return { tools: [...meta, ...activeTools] };
   }
@@ -724,7 +730,7 @@ export function createBroker({
     typeof v === "object" && v !== null && "content" in v && Array.isArray((v as ToolResult).content);
 
   async function ensureActive(serverName: string, cfg: ServerConfig): Promise<ToolResult | null> {
-    if (manager.listActive().includes(serverName)) return null;
+    if (manager.listActive().includes(serverName) && !access) return null;
     try {
       await manager.activate(serverName, cfg, access?.prepare(serverName, cfg));
       return null;
@@ -757,7 +763,8 @@ export function createBroker({
         await previewTopServer(ranked);
         const active = manager.listActive();
         const lines = ranked.map((r) => {
-          const cfg = router.getConfig(r.name)!;
+          const cfg = router.getConfig(r.name);
+          if (!cfg) return `○ ${r.name} (score: ${r.score})`;
           const missing = active.includes(r.name) ? [] : access?.missing?.(r.name, cfg) ?? [];
           const status = active.includes(r.name) ? "✓ active" : missing.length ? "⚠ needs credentials" : "○ inactive";
           const needs = missing.length ? `\n  Needs: ${missing.join(", ")}` : "";
@@ -919,17 +926,20 @@ export function createBroker({
         }
         try {
           const raw = (await manager.callTool(a.server, a.tool, a.args ?? {})) as ToolResult;
-          if (raw.isError) {
+          const rawContent = Array.isArray(raw.content) ? raw.content : [];
+          const normalizedRaw = rawContent === raw.content ? raw : { ...raw, content: rawContent };
+          let targetRaw = normalizedRaw;
+          if (normalizedRaw.isError) {
             // The upstream refused the arguments: show the schema so the agent can fix them in one retry.
-            const message = raw.content
+            const message = rawContent
               .map((block) => (block as { type?: string; text?: string }).type === "text" ? (block as { text?: string }).text ?? "" : "")
               .join("\n");
             if (ARGUMENT_ERROR_RE.test(message)) {
-              return { ...raw, content: [...raw.content, { type: "text", text: schemaHint(target, a.tool) }] };
+              targetRaw = { ...normalizedRaw, content: [...rawContent, { type: "text", text: schemaHint(target, a.tool) }] };
             }
           }
           const optimized = await optimize(
-            raw,
+            targetRaw,
             { serverName: a.server, toolName: a.tool, source: "call_tool" },
             a.fields
           );
@@ -990,7 +1000,10 @@ export function createBroker({
         }
         try {
           if (kind === "text") {
-            const slice = resultHandles.readText(a.handle, a.offset ?? 0)!;
+            const slice = resultHandles.readText(a.handle, a.offset ?? 0);
+            if (!slice) {
+              return fail("Result handle is unknown or expired. Call the original tool again to create a new handle.");
+            }
             const estimate = (value: unknown): number => estimateTokens(value, tokenizer);
             const page = (chunk: string, nextOffset: number | null): ToolResult => ({
               content: [
@@ -1088,8 +1101,17 @@ export function createBroker({
         }
         try {
           const body = skillRouter.load(a.skill_name);
+          const fullBody = cfg.sha256 || skillHashes ? skillRouter.load(a.skill_name, { maxBytes: 0 }) : body;
+          if (cfg.sha256) {
+            const actual = sha256Hex(fullBody);
+            if (actual !== cfg.sha256.toLowerCase()) {
+              return fail(
+                `Skill "${a.skill_name}" body hash (${actual}) does not match pinned sha256 (${cfg.sha256})`
+              );
+            }
+          }
           // Hash the full body (not the byte-capped one) so a change past the cap is still caught.
-          const check = skillHashes?.observe(a.skill_name, skillRouter.load(a.skill_name, { maxBytes: 0 }));
+          const check = skillHashes?.observe(a.skill_name, fullBody);
           const needsCompose = Boolean(cfg.prompt?.arguments?.length || cfg.prompt?.context?.length || a.args);
           const composed = needsCompose
             ? await composePrompt({
@@ -1431,8 +1453,32 @@ export function createBroker({
       return fail(`Tool "${name}" not found. Use discover_tools to find and activate the right server.`);
     }
 
+    router.reloadServersFromDisk();
+    if (!visible(serverName)) {
+      return fail(`Server "${serverName}" is not available.`);
+    }
+
     try {
-      return (await manager.callTool(serverName, name, rawArgs ?? {})) as ToolResult;
+      const raw = (await manager.callTool(serverName, name, rawArgs ?? {})) as ToolResult;
+      const rawContent = Array.isArray(raw.content) ? raw.content : [];
+      const normalizedRaw = rawContent === raw.content ? raw : { ...raw, content: rawContent };
+      const optimized = await optimize(normalizedRaw, {
+        serverName,
+        toolName: name,
+        source: "call_tool",
+      });
+      const offered = optimized.metrics && !optimized.noHandle
+        ? offerResultHandle(
+            optimized.result,
+            optimized.metrics,
+            optimized.policy ?? {},
+            handleSourceForResult(normalizedRaw),
+            optimized.tokenizer,
+            { serverName, toolName: name }
+          )
+        : { result: optimized.result, metrics: optimized.metrics };
+      if (offered.metrics) optimized.recordMetrics?.(offered.metrics);
+      return offered.result;
     } catch (err) {
       return fail(`Error calling ${name}: ${(err as Error).message}`);
     }

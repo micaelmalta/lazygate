@@ -2,6 +2,15 @@ node_modules
 dist
 .git
 .claude
+.worktrees
+.github
+benchmarks
+benchmark-results
+docs
+skills
+*.md
+Dockerfile
+docker-compose.yml
 *.log
 .env
 .env.*

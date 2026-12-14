@@ -10,6 +10,19 @@ import { effectiveAuthScope, type ServerConfig } from "../router.js";
 import { bareToolName } from "../tool-names.js";
 import type { Registry } from "../registry.js";
 import { CredentialResolver, type SecretStore } from "./credentials.js";
+import { Redactor } from "./redact.js";
+
+function gatewayStdioWrapper(env: NodeJS.ProcessEnv = process.env): string[] {
+  const raw = env.LAZYGATE_STDIO_WRAPPER?.trim();
+  if (!raw) return [];
+  try {
+    const v = JSON.parse(raw) as unknown;
+    if (Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && x.length > 0)) return v as string[];
+  } catch {
+    /* invalid wrapper ignored here; ProcessManager/server validates */
+  }
+  return [];
+}
 
 export interface WarmIndexResult {
   /** Servers whose tools were written to the shared ToolIndex. */
@@ -44,15 +57,25 @@ export async function warmSharedToolIndex(opts: {
   registry: Registry;
   secrets: SecretStore;
   stdioCommandAllowlist?: readonly string[];
+  allowStdio?: boolean;
+  stdioWrapper?: readonly string[];
 }): Promise<WarmIndexResult> {
   const { registry, secrets } = opts;
   const resolver = new CredentialResolver(secrets);
+  const redactor = new Redactor();
+  const wrapper = opts.stdioWrapper ?? gatewayStdioWrapper();
+  const allowStdio = opts.allowStdio ?? (process.env.LAZYGATE_GATEWAY_ALLOW_STDIO === "1" || wrapper.length > 0);
   const result: WarmIndexResult = { indexed: [], skipped: [], failed: [] };
 
   const manager = new ProcessManager({
     oauthInteractive: false,
     defaultInheritEnv: false,
+    allowStdio,
+    stdioWrapper: wrapper,
+    scratchCwd: true,
     stdioCommandAllowlist: opts.stdioCommandAllowlist,
+    onSecrets: (values) => redactor.add(values),
+    redactLog: (line) => redactor.text(line),
     idleTtlMs: 0,
     maxActiveServers: 0,
     maxActiveTools: 0,
@@ -82,7 +105,7 @@ export async function warmSharedToolIndex(opts: {
         registry.toolIndex.record(name, cfg, bare);
         result.indexed.push({ name, tools: bare.length });
       } catch (err) {
-        result.failed.push({ name, error: (err as Error).message });
+        result.failed.push({ name, error: redactor.text((err as Error).message) });
       } finally {
         manager.deactivate(name);
       }

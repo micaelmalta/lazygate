@@ -46,7 +46,7 @@ export function buildManifest(
   let used = head.length + tail.length + 2;
   let omitted = 0;
   for (const [name, cfg] of Object.entries(servers)) {
-    if (!cfg.manifest) continue;
+    if (!cfg.manifest || cfg.disabled) continue;
     const tools = selectTools(cfg, index.get(name, cfg), limit);
     if (tools.length === 0) continue;
     const marker = cfg.toolChain ? " (run_chain)" : "";

@@ -4,7 +4,7 @@
 
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import { resolve } from "path";
-import { fileMtimeMs, readPrivateJson, writePrivateJson } from "./private-file.js";
+import { fileStamp, readPrivateJson, writePrivateJson } from "./private-file.js";
 
 export interface UserIdentity {
   id: string;
@@ -39,7 +39,7 @@ export function parseDuration(spec: string): number {
 
 export class TokenStore {
   private data: TokenFile = { tokens: {} };
-  private mtime = -1;
+  private stamp = "";
   readonly path: string;
 
   constructor(dir: string) {
@@ -48,18 +48,18 @@ export class TokenStore {
 
   /** Re-read when the file changed, so `token revoke` takes effect on a running gateway. */
   private load(): TokenFile {
-    const m = fileMtimeMs(this.path);
-    if (m !== this.mtime) {
+    const s = fileStamp(this.path);
+    if (s !== this.stamp) {
       this.data = readPrivateJson<TokenFile>(this.path, { tokens: {} }, "token store");
       if (!this.data.tokens) this.data = { tokens: {} };
-      this.mtime = m;
+      this.stamp = s;
     }
     return this.data;
   }
 
   private save(): void {
     writePrivateJson(this.path, this.data);
-    this.mtime = fileMtimeMs(this.path);
+    this.stamp = fileStamp(this.path);
   }
 
   /** Returns the token — this is the only time it is available. */
@@ -72,6 +72,9 @@ export class TokenStore {
     let id = randomBytes(4).toString("hex");
     for (let i = 0; i < 8 && data.tokens[id]; i++) id = randomBytes(4).toString("hex");
     if (data.tokens[id]) throw new Error("Failed to allocate a unique token id");
+    if (opts.expiresInMs !== undefined && !Number.isFinite(opts.expiresInMs)) {
+      throw new Error("Token expiry must be a finite duration");
+    }
     const secret = randomBytes(32).toString("base64url");
     data.tokens[id] = {
       user: opts.user,
@@ -80,7 +83,7 @@ export class TokenStore {
       admin: opts.admin || undefined,
       label: opts.label,
       createdAt: new Date().toISOString(),
-      expiresAt: opts.expiresInMs ? new Date(Date.now() + opts.expiresInMs).toISOString() : undefined,
+      expiresAt: opts.expiresInMs !== undefined ? new Date(Date.now() + opts.expiresInMs).toISOString() : undefined,
     };
     this.save();
     return { id, token: `lzg_${id}_${secret}` };
@@ -95,7 +98,10 @@ export class TokenStore {
     const a = Buffer.from(sha256(m[2]), "hex");
     const b = Buffer.from(entry.hash, "hex");
     if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-    if (entry.expiresAt && Date.parse(entry.expiresAt) <= Date.now()) return null;
+    if (entry.expiresAt) {
+      const exp = Date.parse(entry.expiresAt);
+      if (!Number.isFinite(exp) || exp <= Date.now()) return null;
+    }
     return { id: entry.user, groups: entry.groups, tokenId: m[1], admin: entry.admin === true };
   }
 

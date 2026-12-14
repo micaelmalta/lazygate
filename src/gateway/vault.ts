@@ -13,7 +13,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "crypto";
 import { existsSync, readFileSync } from "fs";
 import { resolve } from "path";
-import { fileMtimeMs, readPrivateJson, writePrivateJson } from "./private-file.js";
+import { fileStamp, readPrivateJson, writePrivateJson } from "./private-file.js";
 import type { UserCredentials } from "./credentials.js";
 
 type VaultFile = Record<string, Record<string, Record<string, string>>>;
@@ -22,7 +22,7 @@ export type VaultKeySource = "env" | "file" | "ephemeral";
 
 export class UserVault {
   private data: VaultFile = {};
-  private mtime = -1;
+  private stamp = "";
   private key?: Buffer;
   private keySource?: VaultKeySource;
   readonly path: string;
@@ -66,12 +66,19 @@ export class UserVault {
   }
 
   private load(): VaultFile {
-    const m = fileMtimeMs(this.path);
-    if (m !== this.mtime) {
+    const s = fileStamp(this.path);
+    if (s !== this.stamp) {
       this.data = readPrivateJson<VaultFile>(this.path, {}, "credential vault");
-      this.mtime = m;
+      this.stamp = s;
     }
     return this.data;
+  }
+
+  private previousKey(): Buffer | undefined {
+    const raw = this.env.LAZYGATE_VAULT_KEY_PREVIOUS;
+    if (!raw) return undefined;
+    const buf = Buffer.from(raw, "base64");
+    return buf.length === 32 ? buf : undefined;
   }
 
   private seal(plain: string, aad: string): string {
@@ -83,16 +90,34 @@ export class UserVault {
   }
 
   private open(sealed: string, aad: string): string | undefined {
-    const [v, iv, tag, ct] = sealed.split(".");
-    if (v !== "v1" || !iv || !tag || !ct) return undefined;
+    const parts = sealed.split(".");
+    if (parts.length !== 4) return undefined;
+    const [v, iv, tag, ct] = parts;
+    if (v !== "v1" || !iv || !tag || ct === undefined) return undefined;
+    const ivBuf = Buffer.from(iv, "base64url");
+    const tagBuf = Buffer.from(tag, "base64url");
+    if (ivBuf.length !== 12 || tagBuf.length !== 16) return undefined;
+    // A misconfigured key fails closed (credentials are simply not returned), as it did on main.
+    let primary: Buffer;
     try {
-      const d = createDecipheriv("aes-256-gcm", this.getKey(), Buffer.from(iv, "base64url"));
-      d.setAAD(Buffer.from(aad));
-      d.setAuthTag(Buffer.from(tag, "base64url"));
-      return Buffer.concat([d.update(Buffer.from(ct, "base64url")), d.final()]).toString("utf-8");
+      primary = this.getKey();
     } catch {
-      return undefined; // wrong key or tampered
+      return undefined;
     }
+    const keys = [primary];
+    const prev = this.previousKey();
+    if (prev) keys.push(prev);
+    for (const key of keys) {
+      try {
+        const d = createDecipheriv("aes-256-gcm", key, ivBuf, { authTagLength: 16 });
+        d.setAAD(Buffer.from(aad));
+        d.setAuthTag(tagBuf);
+        return Buffer.concat([d.update(Buffer.from(ct, "base64url")), d.final()]).toString("utf-8");
+      } catch {
+        /* try next key */
+      }
+    }
+    return undefined; // wrong key or tampered
   }
 
   private static aad = (user: string, server: string, field: string) => `${user}\0${server}\0${field}`;
@@ -100,7 +125,8 @@ export class UserVault {
   /** All stored credentials for a user, decrypted (field names lower-case). */
   get(user: string): UserCredentials {
     const out: UserCredentials = new Map();
-    const mine = this.load()[user];
+    const all = this.load();
+    const mine = Object.hasOwn(all, user) ? all[user] : undefined;
     if (!mine) return out;
     for (const [server, fields] of Object.entries(mine)) {
       const plain: Record<string, string> = {};
@@ -116,7 +142,9 @@ export class UserVault {
   /** Which fields are stored per server — never the values. */
   list(user: string): Record<string, string[]> {
     const out: Record<string, string[]> = {};
-    for (const [server, fields] of Object.entries(this.load()[user] ?? {})) out[server] = Object.keys(fields).sort();
+    const all = this.load();
+    const mine = Object.hasOwn(all, user) ? all[user] : {};
+    for (const [server, fields] of Object.entries(mine)) out[server] = Object.keys(fields).sort();
     return out;
   }
 
@@ -125,7 +153,7 @@ export class UserVault {
     const all = structuredClone(this.load());
     ((all[user] ??= {})[server] ??= {})[f] = this.seal(value, UserVault.aad(user, server, f));
     writePrivateJson(this.path, all);
-    this.mtime = -1;
+    this.stamp = "";
   }
 
   delete(user: string, server: string, field: string): boolean {
@@ -136,7 +164,7 @@ export class UserVault {
     if (!Object.keys(all[user][server]).length) delete all[user][server];
     if (!Object.keys(all[user]).length) delete all[user];
     writePrivateJson(this.path, all);
-    this.mtime = -1;
+    this.stamp = "";
     return true;
   }
 
@@ -157,7 +185,9 @@ export class UserVault {
       const moved: Record<string, string> = {};
       for (const [field, blob] of Object.entries(sealed)) {
         const plain = this.open(blob, UserVault.aad(user, from, field));
-        if (plain === undefined) continue;
+        if (plain === undefined) {
+          throw new Error(`Cannot rename vault credentials for "${from}" (user ${user}): decryption failed (check LAZYGATE_VAULT_KEY)`);
+        }
         moved[field] = this.seal(plain, UserVault.aad(user, to, field));
       }
       delete servers[from];
@@ -167,7 +197,7 @@ export class UserVault {
     }
     if (!changed) return;
     writePrivateJson(this.path, all);
-    this.mtime = -1;
+    this.stamp = "";
   }
 }
 

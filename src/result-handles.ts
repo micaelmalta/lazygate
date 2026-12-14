@@ -228,11 +228,14 @@ export function selectResultFields(value: unknown, fields: string[]): unknown {
   return Array.isArray(value) ? [] : {};
 }
 
-function project(value: unknown, paths: Map<string, string[][]>): unknown | typeof MISSING {
+const MAX_PROJECT_DEPTH = 128;
+
+function project(value: unknown, paths: Map<string, string[][]>, depth = 0): unknown | typeof MISSING {
+  if (depth >= MAX_PROJECT_DEPTH) return MISSING;
   if (Array.isArray(value)) {
     const out: unknown[] = [];
     for (const item of value) {
-      const selected = project(item, paths);
+      const selected = project(item, paths, depth + 1);
       if (selected !== MISSING) out.push(selected);
     }
     return out.length ? out : MISSING;
@@ -254,7 +257,7 @@ function project(value: unknown, paths: Map<string, string[][]>): unknown | type
       group.push(tail);
       childPaths.set(head, group);
     }
-    const child = project(source[key], childPaths);
+    const child = project(source[key], childPaths, depth + 1);
     if (child !== MISSING) define(out, key, child);
   }
   return Object.keys(out).length ? out : MISSING;

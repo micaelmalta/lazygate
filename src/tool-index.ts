@@ -3,6 +3,7 @@
 // Lets discover_tools route by what a server's tools actually do — including for servers
 // whose configured description is generic (e.g. migrated ones) and that are not running.
 
+import { randomBytes } from "crypto";
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, statSync } from "fs";
 import { dirname } from "path";
 import type { ServerConfig } from "./router.js";
@@ -25,11 +26,12 @@ interface Entry {
 const MAX_TOOLS_PER_SERVER = 200;
 const MAX_DESCRIPTION_CHARS = 200;
 
-function fileMtimeMs(path: string): number {
+function fileStamp(path: string): string {
   try {
-    return statSync(path).mtimeMs;
+    const st = statSync(path);
+    return st ? `${st.ino ?? 0}:${st.size ?? 0}:${st.mtimeMs}:${st.ctimeMs ?? 0}` : "";
   } catch {
-    return 0;
+    return "";
   }
 }
 
@@ -46,7 +48,7 @@ export function toolText(tools: IndexedTool[]): string {
 
 export class ToolIndex {
   private data: Record<string, Entry> = {};
-  private mtime = -1;
+  private fileStampStr = "__init__";
   /** Bumped when the file is re-read from disk (another process may have changed anything). */
   private epoch = 0;
   /** Per-server change stamp from one global counter, so stamps never repeat; see {@link revision}. */
@@ -64,12 +66,12 @@ export class ToolIndex {
    */
   private ensureLoaded(): void {
     if (!this.path) return;
-    const m = fileMtimeMs(this.path);
-    if (m === this.mtime) return;
+    const s = fileStamp(this.path);
+    if (s === this.fileStampStr) return;
     this.epoch += 1;
     if (!existsSync(this.path)) {
       this.data = {};
-      this.mtime = m;
+      this.fileStampStr = s;
       return;
     }
     try {
@@ -79,7 +81,7 @@ export class ToolIndex {
       /* corrupt cache — rebuilt as servers are activated */
       this.data = {};
     }
-    this.mtime = m;
+    this.fileStampStr = s;
   }
 
   /**
@@ -99,7 +101,7 @@ export class ToolIndex {
   /** Indexed tools for a server, or [] if unknown or stale (config changed). */
   get(name: string, cfg: ServerConfig): IndexedTool[] {
     this.ensureLoaded();
-    const e = this.data[name];
+    const e = Object.hasOwn(this.data, name) ? this.data[name] : undefined;
     return e && e.sig === serverSignature(cfg) ? e.tools : [];
   }
 
@@ -120,8 +122,8 @@ export class ToolIndex {
   rename(from: string, to: string): void {
     if (from === to) return;
     this.ensureLoaded();
-    if (!(from in this.data)) return;
-    if (to in this.data) delete this.data[to];
+    if (!Object.hasOwn(this.data, from)) return;
+    if (Object.hasOwn(this.data, to)) delete this.data[to];
     this.data[to] = this.data[from]!;
     delete this.data[from];
     this.bump(from);
@@ -158,10 +160,10 @@ export class ToolIndex {
     if (!this.path) return;
     try {
       mkdirSync(dirname(this.path), { recursive: true });
-      const tmp = `${this.path}.${process.pid}.tmp`;
+      const tmp = `${this.path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
       writeFileSync(tmp, JSON.stringify(this.data, null, 2) + "\n");
       renameSync(tmp, this.path);
-      this.mtime = fileMtimeMs(this.path);
+      this.fileStampStr = fileStamp(this.path);
     } catch (err) {
       console.error(`${LOG_PREFIX} could not write tool index: ${(err as Error).message}`);
     }

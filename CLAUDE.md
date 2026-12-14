@@ -64,7 +64,7 @@ lazygate (formerly context-broker) is an MCP server that itself acts as a proxy.
 
 ### Request flow
 
-1. Claude calls a meta-tool (`discover_tools`, `activate_server`, `describe_tool`, `run_chain`, `call_tool`, `deactivate_server`, `list_active_servers`, `discover_skill`, `load_skill`, `read_skill_file`; gateway also has `connect_server` / `disconnect_server`)
+1. Claude calls a meta-tool (`discover_tools`, `activate_server`, `describe_tool`, `run_chain`, `call_tool`, `get_result`, `deactivate_server`, `list_active_servers`, `discover_skill`, `load_skill`, `read_skill_file`; gateway also has `connect_server` / `disconnect_server`)
 2. `broker.ts` validates the arguments (zod) and handles it — scoring via `ToolRouter`/`SkillRouter`, or delegating to `ProcessManager`
 3. `ProcessManager` spawns the child (or opens the HTTP session) if not already active, does the MCP initialize handshake, caches the tool list, rejects tool-name collisions, and calls `onToolsChanged` → `index.ts` sends `notifications/tools/list_changed`
 4. Prefer `call_tool(server, tool, args)` so activated schemas need not appear in `tools/list` (default `expose: "none"`). Direct `CallTool` for a non-meta name is still proxied when the tool was exposed or auto-activated

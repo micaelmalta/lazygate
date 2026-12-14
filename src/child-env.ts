@@ -10,18 +10,31 @@ export const BASE_ENV_KEYS = [
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "LC_*",
   "TMPDIR", "TEMP", "TMP",
   "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
-  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
-  "NPM_CONFIG_*", "XDG_*",
+  "SSL_CERT_FILE", "SSL_CERT_DIR",
+  "NPM_CONFIG_CACHE", "NPM_CONFIG_PREFIX", "NPM_CONFIG_USERCONFIG", "NPM_CONFIG_REGISTRY", "XDG_*",
   "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC",
   "PATHEXT", "WINDIR", "PROGRAMFILES", "PROGRAMDATA", "HOMEDRIVE", "HOMEPATH",
 ];
 
 /**
  * Always removed from child env (even when inheritEnv is true). Covers the vault
- * key (`LAZYGATE_VAULT_KEY`), shared secrets (`LAZYGATE_SECRET_*`), allowlist and
- * other gateway-only settings. Case-insensitive prefix match.
+ * key (`LAZYGATE_VAULT_KEY`), shared secrets (`LAZYGATE_SECRET_*`), allowlist,
+ * runtime code-injection vars, and npm auth tokens. Case-insensitive prefix/exact match.
  */
-export const STRIP_ENV_PREFIXES = ["LAZYGATE_"];
+export const STRIP_ENV_PREFIXES = [
+  "LAZYGATE_",
+  "LD_",
+  "DYLD_",
+  "NODE_OPTIONS",
+  "BASH_ENV",
+  "ENV",
+  "PYTHONSTARTUP",
+  "PERL5OPT",
+  "RUBYOPT",
+  "NPM_CONFIG__AUTH",
+  "NPM_CONFIG_AUTH",
+  "NPM_TOKEN",
+];
 
 function matcher(patterns: string[]): (key: string) => boolean {
   const exact = new Set<string>();

@@ -10,3 +10,4 @@ node_modules/
 *.bak-*
 security-report-*.md
 benchmark-results/
+.worktrees/

@@ -5,7 +5,7 @@
 
 import { createServer, type IncomingMessage, type ServerResponse, type Server as HttpServer } from "http";
 import type { AddressInfo } from "net";
-import { randomUUID } from "crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "crypto";
 import { AsyncLocalStorage } from "async_hooks";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -20,10 +20,11 @@ import {
   ErrorCode,
   isInitializeRequest,
 } from "@modelcontextprotocol/sdk/types.js";
-import { ProcessManager } from "../process-manager.js";
+import { GlobalChildBudget, ProcessManager } from "../process-manager.js";
 import { createBroker, type BrokerAccess, type ToolResult } from "../broker.js";
 import { META_TOOL_NAMES } from "../meta-tools.js";
 import { formatSkillUri, parseSkillUri } from "../skill-router.js";
+import { sha256Hex } from "../skill-hashes.js";
 import { composePrompt, promptArgumentsForList } from "../prompt-compose.js";
 import { skillProvenance } from "../broker.js";
 import { estimateTokens, type OptimizationMetrics, type Tokenizer } from "../response-optimizer.js";
@@ -38,7 +39,7 @@ import { AuditLog } from "./audit.js";
 import { Redactor } from "./redact.js";
 import { UserVault, mergeCreds } from "./vault.js";
 import { UserProfileStore } from "./profile.js";
-import { readBody, sendJson } from "./http-util.js";
+import { PayloadTooLargeError, readBody, readRawBody, sendJson } from "./http-util.js";
 import { AuthFailureLimiter, clientKey } from "./rate-limit.js";
 import { handleUi, isUiPath } from "./ui-api.js";
 import {
@@ -95,6 +96,8 @@ export interface GatewayOptions {
   maxSessionsPerUser?: number;
   /** Extra Host header values to accept (when behind a proxy or bound to a non-loopback address). */
   allowedHosts?: string[];
+  /** Trusted reverse-proxy IPs whose X-Forwarded-For header should be honored. */
+  trustedProxies?: readonly string[];
   /**
    * Public base URL of this gateway (scheme://host[:port], no trailing slash). Used for OAuth
    * redirect URIs. Defaults to http://127.0.0.1:<port> (or the listen host when not loopback).
@@ -111,6 +114,8 @@ export interface GatewayOptions {
   maxActiveServers?: number;
   /** Max total tools across active servers per session (0 = unlimited). */
   maxActiveTools?: number;
+  /** Global cap on active stdio child processes across all sessions (default 64, 0 = unlimited). */
+  maxTotalChildren?: number;
   /**
    * When true, every server exposes tools as `server__tool` unless it sets
    * `namespaceTools: false`. Default false.
@@ -157,6 +162,7 @@ interface Session {
   transport: StreamableHTTPServerTransport;
   /** Credentials from the latest request headers (stored ones are merged in per request). */
   creds: UserCredentials;
+  requestCreds: AsyncLocalStorage<UserCredentials>;
   redactor: Redactor;
   createdAt: number;
   lastSeen: number;
@@ -173,6 +179,8 @@ const firstText = (r: ToolResult): string => {
   return typeof c?.text === "string" ? c.text : "";
 };
 
+const OAUTH_CSRF_COOKIE = "lzg_oauth_csrf";
+
 function parseCookies(header: string | string[] | undefined): Record<string, string> {
   const raw = Array.isArray(header) ? header.join(";") : header ?? "";
   const out: Record<string, string> = {};
@@ -181,13 +189,33 @@ function parseCookies(header: string | string[] | undefined): Record<string, str
     if (i < 0) continue;
     const k = part.slice(0, i).trim();
     const v = part.slice(i + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      /* ignore malformed cookie encoding */
+    }
   }
   return out;
 }
 
-function oauthBindSetCookie(token: string): string {
-  return `${OAUTH_BIND_COOKIE}=${encodeURIComponent(token)}; Path=/oauth; HttpOnly; SameSite=Lax; Max-Age=600`;
+function safeCookieEqual(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+function oauthBindSetCookie(token: string, secure = false): string {
+  return `${OAUTH_BIND_COOKIE}=${encodeURIComponent(token)}; Path=/oauth; HttpOnly; SameSite=Lax; Max-Age=600${secure ? "; Secure" : ""}`;
+}
+
+function oauthCsrfSetCookie(token: string, secure = false): string {
+  return `${OAUTH_CSRF_COOKIE}=${encodeURIComponent(token)}; Path=/oauth; HttpOnly; SameSite=Lax; Max-Age=600${secure ? "; Secure" : ""}`;
+}
+
+function oauthCsrfClearCookie(secure = false): string {
+  return `${OAUTH_CSRF_COOKIE}=; Path=/oauth; HttpOnly; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`;
 }
 
 /** Security headers for the OAuth pages (they are HTML, so they get the same framing/MIME rules). */
@@ -213,8 +241,8 @@ function stdioWrapper(env: NodeJS.ProcessEnv = process.env): string[] {
   throw new Error("LAZYGATE_STDIO_WRAPPER must be a non-empty JSON array of strings");
 }
 
-function oauthBindClearCookie(): string {
-  return `${OAUTH_BIND_COOKIE}=; Path=/oauth; HttpOnly; SameSite=Lax; Max-Age=0`;
+function oauthBindClearCookie(secure = false): string {
+  return `${OAUTH_BIND_COOKIE}=; Path=/oauth; HttpOnly; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`;
 }
 
 export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
@@ -224,12 +252,20 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   const idleMs = opts.idleMs ?? 30 * 60_000;
   const maxSessions = opts.maxSessions ?? 100;
   const maxPerUser = opts.maxSessionsPerUser ?? 10;
+  const childBudget = new GlobalChildBudget(opts.maxTotalChildren ?? 64);
   const resolver = new CredentialResolver(secrets);
   const sessions = new Map<string, Session>();
   const authLimiter = new AuthFailureLimiter(20, 60_000);
   const startedAt = Date.now();
   /** Filled after listen; used by OAuth redirect and connect links. */
-  let publicUrl = opts.publicUrl?.replace(/\/$/, "") ?? "";
+  let publicUrl = "";
+  if (opts.publicUrl) {
+    const u = new URL(opts.publicUrl);
+    if (!["http:", "https:"].includes(u.protocol) || u.username || u.password || u.search || u.hash) {
+      throw new Error("--public-url must be an http(s) origin/path without credentials, query, or fragment");
+    }
+    publicUrl = u.href.replace(/\/$/, "");
+  }
 
   async function beginOAuth(userId: string, name: string, cfg: ServerConfig): Promise<string> {
     if (!cfg.url || !wantsOAuth(cfg)) throw new Error(`Server "${name}" does not use OAuth`);
@@ -266,10 +302,11 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     void s.server.close().catch(() => undefined);
   }
 
-  /** Tell every live MCP session to re-fetch prompts/resources (skills catalog / installs changed). */
-  function notifyPromptCatalogChanged(): void {
+  /** Tell live MCP sessions to re-fetch prompts/resources (scoped to `userId` on personal installs). */
+  function notifyPromptCatalogChanged(userId?: string): void {
     for (const s of sessions.values()) {
       if (s.closed) continue;
+      if (userId && s.user.id !== userId) continue;
       s.server.sendPromptListChanged().catch(() => undefined);
       s.server.sendResourceListChanged().catch(() => undefined);
     }
@@ -289,7 +326,9 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       }
     );
 
-    const session = { user, server, creds, redactor, createdAt: Date.now(), lastSeen: Date.now(), closed: false, id: "" } as Session;
+    const requestCreds = new AsyncLocalStorage<UserCredentials>();
+    const session = { user, server, creds, requestCreds, redactor, createdAt: Date.now(), lastSeen: Date.now(), closed: false, id: "" } as Session;
+    const activeCreds = () => requestCreds.getStore() ?? session.creds;
 
     session.manager = new ProcessManager({
       owner: user.id,
@@ -308,9 +347,16 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       idleTtlMs: opts.serverIdleTtlMs,
       maxActiveServers: opts.maxActiveServers,
       maxActiveTools: opts.maxActiveTools,
+      globalChildBudget: childBudget,
+      onServerRequest: (_serverName, method, params) => {
+        if (method === "roots/list") return server.listRoots(params as never);
+        if (method === "sampling/createMessage") return server.createMessage(params as never);
+        if (method === "elicitation/create") return server.elicitInput(params as never);
+        return Promise.reject(new Error(`Unsupported method: ${method}`));
+      },
       namespaceTools: opts.namespaceTools,
       reservedToolNames: META_TOOL_NAMES,
-      onSecrets: (values) => redactor.add(values),
+      onSecrets: (values) => redactor.add(values, { pinned: true }),
       redactLog: (line) => redactor.text(line),
       onToolsChanged: () => {
         if (!session.closed) server.sendToolListChanged().catch(() => undefined);
@@ -347,14 +393,14 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         );
       },
       prepare: (name, cfg) => {
-        const r = resolver.resolve(name, cfg, session.creds);
+        const r = resolver.resolve(name, cfg, activeCreds());
         redactor.add(r.secretValues);
         return r.runtime;
       },
-      missing: (name, cfg) => connectionGaps(user.id, name, cfg, session.creds),
+      missing: (name, cfg) => connectionGaps(user.id, name, cfg, activeCreds()),
       connect: async (name, cfg) => {
         if (cfg.disabled || !canAccess(cfg, user)) throw new Error(`Unknown server: "${name}"`);
-        const gaps = connectionGaps(user.id, name, cfg, session.creds);
+        const gaps = connectionGaps(user.id, name, cfg, activeCreds());
         const needsOauth = wantsOAuth(cfg) && !hasStoredToken(name, oauthOwner(user.id, cfg));
         const needsKey = gaps.some((g) => g.startsWith("X-Lazygate-Cred-") || g.startsWith("secret "));
         if (!needsOauth && !needsKey && gaps.length === 0) {
@@ -397,7 +443,8 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           ? `Disconnected "${name}" (${parts.join(", ")}).`
           : `Nothing stored for "${name}".`;
       },
-      onSecrets: (values) => redactor.add(values),
+      onSecrets: (values) => redactor.add(values, { pinned: true }),
+      redactResult: (r) => redactor.result(r),
       // Each tool call a script makes is audited like a direct call, tagged with its origin.
       onNestedCall: (e) =>
         audit.record({
@@ -407,7 +454,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           server: e.server,
           ok: e.ok,
           ms: e.ms,
-          error: e.error ? e.error.slice(0, 200) : undefined,
+          error: e.error ? redactor.text(e.error).slice(0, 200) : undefined,
           via: "run_chain",
         }),
     };
@@ -559,7 +606,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           ],
         };
       } catch (err) {
-        throw new McpError(ErrorCode.InvalidParams, (err as Error).message);
+        throw new McpError(ErrorCode.InvalidParams, redactor.text((err as Error).message));
       }
     });
 
@@ -589,6 +636,12 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       try {
         const cfg = registry.skillRouter.getConfig(name)!;
         const body = registry.skillRouter.load(name, { maxBytes: 0 });
+        if (cfg.sha256) {
+          const actual = sha256Hex(body);
+          if (actual !== cfg.sha256.toLowerCase()) {
+            throw new Error(`Skill "${name}" body hash (${actual}) does not match pinned sha256 (${cfg.sha256})`);
+          }
+        }
         const skillCheck = registry.skillHashes.observe(name, body);
         const composed = await composePrompt({
           body,
@@ -624,7 +677,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           ],
         };
       } catch (err) {
-        throw new McpError(ErrorCode.InvalidParams, (err as Error).message);
+        throw new McpError(ErrorCode.InvalidParams, redactor.text((err as Error).message));
       }
     });
 
@@ -648,7 +701,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           continue;
         }
         session.manager.activate(name, cfg, runtime).catch((err) => {
-          console.error(`${LOG_PREFIX} [${user.id}] auto-activate "${name}" failed: ${(err as Error).message}`);
+          console.error(`${LOG_PREFIX} [${user.id}] auto-activate "${name}" failed: ${redactor.text((err as Error).message)}`);
         });
       }
     };
@@ -659,10 +712,19 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   // ── HTTP ──────────────────────────────────────────────────────────────────
 
   let httpServer: HttpServer;
+  let draining = false;
+  let pendingInitializations = 0;
+
+  function normalizeHostHeader(h: string): string {
+    const lower = h.trim().toLowerCase();
+    return lower.replace(/:(80|443)$/, "");
+  }
 
   /** DNS-rebinding protection: only answer requests addressed to us. */
   function hostAllowed(req: IncomingMessage): boolean {
-    const port = (httpServer.address() as AddressInfo).port;
+    const addr = httpServer.address();
+    if (!addr || typeof addr === "string") return false;
+    const port = addr.port;
     const allowed = new Set([
       `127.0.0.1:${port}`,
       `localhost:${port}`,
@@ -670,12 +732,18 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       `${host}:${port}`,
       ...(opts.allowedHosts ?? []),
     ]);
-    const hostHeader = req.headers.host;
-    if (!hostHeader || !allowed.has(hostHeader)) return false;
+    try {
+      if (publicUrl) allowed.add(new URL(publicUrl).host);
+    } catch {
+      /* ignore */
+    }
+    const hostHeader = req.headers.host ? normalizeHostHeader(req.headers.host) : undefined;
+    const allowedLower = new Set([...allowed].map(normalizeHostHeader));
+    if (!hostHeader || !allowedLower.has(hostHeader)) return false;
     const origin = req.headers.origin;
     if (origin) {
       try {
-        if (!allowed.has(new URL(origin).host)) return false;
+        if (!allowedLower.has(normalizeHostHeader(new URL(origin).host))) return false;
       } catch {
         return false;
       }
@@ -683,17 +751,68 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     return true;
   }
 
+  const trustedProxies = new Set(opts.trustedProxies ?? []);
+  const metrics = {
+    httpRequests: 0,
+    authFailed: 0,
+    authRateLimited: 0,
+    llmRequests: 0,
+    llmErrors: 0,
+  };
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const [path, rawQuery = ""] = (req.url ?? "/").split("?");
+    metrics.httpRequests++;
+    const reqId = (typeof req.headers["x-request-id"] === "string" && /^[\w-]{1,64}$/.test(req.headers["x-request-id"]))
+      ? req.headers["x-request-id"]
+      : randomUUID();
+    res.setHeader("X-Request-Id", reqId);
+    if (publicUrl.startsWith("https://")) {
+      res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+    const qIdx = (req.url ?? "/").indexOf("?");
+    const path = qIdx === -1 ? (req.url ?? "/") : (req.url ?? "/").slice(0, qIdx);
+    const rawQuery = qIdx === -1 ? "" : (req.url ?? "/").slice(qIdx + 1);
 
     if (path === "/healthz") {
       res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
       return;
     }
 
+    if (path === "/readyz") {
+      const ready = !draining && sessions.size < maxSessions;
+      res.writeHead(ready ? 200 : 503, { "Content-Type": "text/plain" }).end(ready ? "ok" : "unavailable");
+      return;
+    }
+
+    if (path === "/metrics" && (req.method === "GET" || req.method === "HEAD")) {
+      const user = tokens.verify(bearerToken(req.headers.authorization));
+      if (!user || !user.admin) {
+        return sendJson(res, user ? 403 : 401, { error: user ? "admin required" : "unauthorized" });
+      }
+      const body = [
+        "# TYPE lazygate_sessions_active gauge",
+        `lazygate_sessions_active ${sessions.size}`,
+        "# TYPE lazygate_http_requests_total counter",
+        `lazygate_http_requests_total ${metrics.httpRequests}`,
+        "# TYPE lazygate_auth_failures_total counter",
+        `lazygate_auth_failures_total ${metrics.authFailed}`,
+        "# TYPE lazygate_auth_rate_limited_total counter",
+        `lazygate_auth_rate_limited_total ${metrics.authRateLimited}`,
+        "# TYPE lazygate_llm_requests_total counter",
+        `lazygate_llm_requests_total ${metrics.llmRequests}`,
+        "# TYPE lazygate_stdio_children_active gauge",
+        `lazygate_stdio_children_active ${childBudget.active}`,
+      ].join("\n") + "\n";
+      res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(req.method === "HEAD" ? undefined : body);
+      return;
+    }
+
     if (!hostAllowed(req)) return sendJson(res, 403, { error: "host not allowed" });
 
-    // Confirm Connect in this browser (sets bind cookie), then redirect to the IdP.
+    const isHttps = publicUrl.startsWith("https://");
+
+    // Confirm Connect in this browser (GET renders POST form + CSRF cookie; POST sets bind cookie and redirects).
     if (path === "/oauth/start" && (req.method === "GET" || req.method === "HEAD")) {
       const q = new URLSearchParams(rawQuery);
       const state = q.get("state") ?? "";
@@ -704,24 +823,61 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         res.end(req.method === "HEAD" ? undefined : html);
         return;
       }
-      if (q.get("confirm") === "1") {
-        res.writeHead(302, {
-          Location: pending.authorizationUrl,
-          "Set-Cookie": oauthBindSetCookie(pending.bindToken),
-          ...OAUTH_PAGE_HEADERS,
-        });
-        res.end();
-        return;
-      }
-      const confirmUrl = `${publicUrl}/oauth/start?state=${encodeURIComponent(state)}&confirm=1`;
+      const csrfToken = randomBytes(32).toString("base64url");
       const html = oauthStartPage({
         serverName: pending.serverName,
         owner: pending.owner,
-        confirmUrl,
+        confirmUrl: `${publicUrl}/oauth/start`,
+        state,
+        csrfToken,
         uiUrl: `${publicUrl}/ui`,
       });
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", ...OAUTH_PAGE_HEADERS });
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Set-Cookie": oauthCsrfSetCookie(csrfToken, isHttps),
+        ...OAUTH_PAGE_HEADERS,
+      });
       res.end(req.method === "HEAD" ? undefined : html);
+      return;
+    }
+
+    if (path === "/oauth/start" && req.method === "POST") {
+      const secFetchSite = req.headers["sec-fetch-site"];
+      if (typeof secFetchSite === "string" && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+        return sendJson(res, 403, { error: "cross-origin oauth confirmation rejected" });
+      }
+      const rawBody = await readRawBody(req, 8 * 1024);
+      const form = new URLSearchParams(rawBody);
+      const state = form.get("state") ?? "";
+      const csrfForm = form.get("csrf") ?? "";
+      const csrfCookie = parseCookies(req.headers.cookie)[OAUTH_CSRF_COOKIE];
+      if (!safeCookieEqual(csrfForm, csrfCookie)) {
+        const html = oauthCallbackPage(false, "Invalid confirmation token — open Connect again from the UI", `${publicUrl}/ui`);
+        res.writeHead(403, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Set-Cookie": oauthCsrfClearCookie(isHttps),
+          ...OAUTH_PAGE_HEADERS,
+        });
+        res.end(html);
+        return;
+      }
+      const pending = peekPendingAuth(state);
+      if (!pending) {
+        const html = oauthCallbackPage(false, "OAuth state is invalid or expired — start Connect again from the UI", `${publicUrl}/ui`);
+        res.writeHead(400, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Set-Cookie": oauthCsrfClearCookie(isHttps),
+          ...OAUTH_PAGE_HEADERS,
+        });
+        res.end(html);
+        return;
+      }
+      res.writeHead(303, {
+        Location: pending.authorizationUrl,
+        "Set-Cookie": [oauthBindSetCookie(pending.bindToken, isHttps), oauthCsrfClearCookie(isHttps)],
+        ...OAUTH_PAGE_HEADERS,
+      });
+      res.end();
       return;
     }
 
@@ -753,7 +909,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       res.writeHead(ok ? 200 : 400, {
         "Content-Type": "text/html; charset=utf-8",
         ...OAUTH_PAGE_HEADERS,
-        "Set-Cookie": oauthBindClearCookie(),
+        "Set-Cookie": oauthBindClearCookie(isHttps),
       });
       res.end(req.method === "HEAD" ? undefined : html);
       return;
@@ -761,18 +917,23 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
 
     if (path.startsWith("/v1/")) {
       if (!opts.llmGateway) return sendJson(res, 404, { error: "not found" });
-      const ip = clientKey(req);
+      const ip = clientKey(req, trustedProxies);
       const wait = authLimiter.retryAfterSec(ip);
       if (wait > 0) {
-        audit.recordSecurity({ action: "auth.rate_limited", surface: "llm", ip, ok: false });
+        metrics.authRateLimited++;
+        if (authLimiter.shouldAuditRateLimit(ip)) {
+          audit.recordSecurity({ action: "auth.rate_limited", surface: "llm", ip, ok: false });
+        }
         return sendJson(res, 429, { error: { message: "too many failed attempts", type: "authentication_error" } }, { "Retry-After": String(wait) });
       }
       const user = tokens.verify(bearerToken(req.headers.authorization));
       if (!user) {
+        metrics.authFailed++;
         authLimiter.fail(ip);
         audit.recordSecurity({ action: "auth.failed", surface: "llm", ip, ok: false });
         return sendJson(res, 401, { error: { message: "unauthorized", type: "authentication_error" } }, { "WWW-Authenticate": 'Bearer realm="lazygate-llm"' });
       }
+      metrics.llmRequests++;
       registry.router.reloadServersFromDisk();
       return handleLlmGatewayRequest(req, res, path, {
         config: opts.llmGateway,
@@ -815,6 +976,20 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
             })),
           notifyPromptCatalogChanged,
           stdioCommandAllowlist: opts.stdioCommandAllowlist,
+          allowStdio: process.env.LAZYGATE_GATEWAY_ALLOW_STDIO === "1" || stdioWrapper().length > 0,
+          stdioWrapper: stdioWrapper(),
+          onTokenRevoked: (tokenId) => {
+            for (const s of [...sessions.values()]) {
+              if (s.user.tokenId === tokenId) closeSession(s);
+            }
+          },
+          closeSession: (sessionId) => {
+            const s = sessions.get(sessionId);
+            if (!s) return false;
+            closeSession(s);
+            return true;
+          },
+          trustedProxies,
           authLimiter,
         },
         req,
@@ -824,14 +999,18 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       );
     }
 
-    const ip = clientKey(req);
+    const ip = clientKey(req, trustedProxies);
     const wait = authLimiter.retryAfterSec(ip);
     if (wait > 0) {
-      audit.recordSecurity({ action: "auth.rate_limited", surface: "mcp", ip, ok: false });
+      metrics.authRateLimited++;
+      if (authLimiter.shouldAuditRateLimit(ip)) {
+        audit.recordSecurity({ action: "auth.rate_limited", surface: "mcp", ip, ok: false });
+      }
       return sendJson(res, 429, { error: "too many failed attempts" }, { "Retry-After": String(wait) });
     }
     const user = tokens.verify(bearerToken(req.headers.authorization));
     if (!user) {
+      metrics.authFailed++;
       authLimiter.fail(ip);
       audit.recordSecurity({ action: "auth.failed", surface: "mcp", ip, ok: false });
       return sendJson(res, 401, { error: "unauthorized" }, { "WWW-Authenticate": 'Bearer realm="lazygate"' });
@@ -842,6 +1021,10 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       try {
         body = await readBody(req);
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          const e = rpcError(413, -32700, err.message);
+          return sendJson(res, e.status, e.body);
+        }
         const e = rpcError(400, -32700, (err as Error).message);
         return sendJson(res, e.status, e.body);
       }
@@ -860,8 +1043,9 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
 
     if (sessionId) {
       const session = sessions.get(sessionId);
-      // A session id is not a credential: it only works for the user who created it.
-      if (!session || session.user.id !== user.id) {
+      // A session id is not a credential: bind to both user.id and tokenId so a
+      // lower-privilege token cannot hijack an admin/high-group token's session.
+      if (!session || session.user.id !== user.id || session.user.tokenId !== user.tokenId) {
         audit.recordSecurity({
           user: user.id,
           action: session ? "session.mismatch" : "session.unknown",
@@ -874,30 +1058,44 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         const e = rpcError(404, -32001, "Session not found");
         return sendJson(res, e.status, e.body);
       }
+      session.user = user;
       session.lastSeen = Date.now();
       session.creds = creds;
       session.redactor.add(Array.from(creds.values()).flatMap((f) => Object.values(f)));
-      return session.transport.handleRequest(req, res, body);
+      return session.requestCreds.run(creds, () => session.transport.handleRequest(req, res, body));
     }
 
     if (req.method === "POST" && isInitializeRequest(body)) {
       const mine = [...sessions.values()].filter((s) => s.user.id === user.id).length;
-      if (sessions.size >= maxSessions || mine >= maxPerUser) {
+      if (sessions.size + pendingInitializations >= maxSessions || mine >= maxPerUser) {
         const e = rpcError(503, -32002, "Too many sessions");
         return sendJson(res, e.status, e.body);
       }
-      const session = createSession(user, creds);
-      session.redactor.add(Array.from(creds.values()).flatMap((f) => Object.values(f)));
-      await session.server.connect(session.transport);
-      audit.recordSecurity({
-        user: user.id,
-        action: "session.create",
-        surface: "mcp",
-        ip,
-        ok: true,
-        target: user.tokenId,
-      });
-      return session.transport.handleRequest(req, res, body);
+      pendingInitializations++;
+      let session: Session | undefined;
+      try {
+        session = createSession(user, creds);
+        session.redactor.add(Array.from(creds.values()).flatMap((f) => Object.values(f)));
+        await session.server.connect(session.transport);
+        const r = await session.transport.handleRequest(req, res, body);
+        if (!session.id) closeSession(session);
+        else {
+          audit.recordSecurity({
+            user: user.id,
+            action: "session.create",
+            surface: "mcp",
+            ip,
+            ok: true,
+            target: user.tokenId,
+          });
+        }
+        return r;
+      } catch (err) {
+        if (session) closeSession(session);
+        throw err;
+      } finally {
+        pendingInitializations--;
+      }
     }
 
     const e = rpcError(400, -32000, "Missing Mcp-Session-Id (send an initialize request first)");
@@ -911,6 +1109,14 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       sendJson(res, e.status, e.body);
     });
   });
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 30_000;
+  httpServer.maxConnections = 1024;
+  httpServer.on("clientError", (err, socket) => {
+    if ((err as NodeJS.ErrnoException).code === "ECONNRESET" || !socket.writable) return;
+    socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+  });
 
   await new Promise<void>((resolveListen, rejectListen) => {
     httpServer.once("error", rejectListen);
@@ -922,7 +1128,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     for (const s of [...sessions.values()]) {
       if (s.lastSeen < cutoff) {
         console.error(`${LOG_PREFIX} closing idle session for ${s.user.id}`);
-        void s.transport.close().catch(() => closeSession(s));
+        void s.transport.close().catch(() => undefined).finally(() => closeSession(s));
       }
     }
   }, Math.min(60_000, Math.max(1_000, idleMs / 2)));
@@ -950,13 +1156,16 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   }
   return {
     url: `http://${shownHost}:${port}/mcp`,
-    llmUrl: opts.llmGateway ? `${publicUrl}/openai/v1` : undefined,
+    llmUrl: opts.llmGateway ? `${publicUrl}/v1` : undefined,
     port,
     publicUrl,
     sessionCount: () => sessions.size,
     close: async () => {
+      draining = true;
       clearInterval(sweep);
       for (const s of [...sessions.values()]) closeSession(s);
+      // Sessions are already closed above, so open streams end; drop remaining sockets now
+      // (matches main). A 5 s graceful wait made every close() exceed the test hook timeout.
       await new Promise<void>((r) => {
         httpServer.close(() => r());
         httpServer.closeAllConnections?.();

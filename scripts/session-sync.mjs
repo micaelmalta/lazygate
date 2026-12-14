@@ -12,7 +12,7 @@
 // Installed by `migrate` to ~/.config/lazygate/scripts/ together with lib/shared.mjs.
 
 import { existsSync, readdirSync, lstatSync } from "fs";
-import { resolve, dirname, basename, relative } from "path";
+import { resolve, dirname, basename, relative, extname, sep } from "path";
 import { homedir } from "os";
 import {
   readJsonFile,
@@ -67,7 +67,7 @@ function main() {
     for (const skillPath of findFiles(pluginsCache, { name: "SKILL.md", type: "file", maxDepth: 10 })) {
       const skillDir   = dirname(skillPath);
       const skillName  = basename(skillDir);
-      const rel        = relative(pluginsCache, skillDir).split("/");
+      const rel        = relative(pluginsCache, skillDir).split(sep);
       const pluginName = rel[1] ?? skillName;
       const key        = `${pluginName}:${skillName}`;
 
@@ -78,6 +78,23 @@ function main() {
         skills[key] = entry;
       } catch (err) {
         process.stderr.write(`[session-sync] skipped ${skillPath}: ${err.message}\n`);
+      }
+    }
+    for (const commandsDir of findFiles(pluginsCache, { name: "commands", type: "dir", maxDepth: 6 })) {
+      const parentDir = dirname(commandsDir);
+      const rel = relative(pluginsCache, parentDir).split(sep);
+      const pluginName = rel[1] ?? rel[0];
+      if (!pluginName || existsSync(resolve(parentDir, "SKILL.md"))) continue;
+      for (const file of readdirSync(commandsDir)) {
+        if (extname(file) !== ".md") continue;
+        const key = `${pluginName}:${basename(file, ".md")}`;
+        if (skills[key]) continue;
+        try {
+          skills[key] = deriveEntry(key, resolve(commandsDir, file), { plugin: pluginName }, { command: true });
+          added++;
+        } catch (err) {
+          process.stderr.write(`[session-sync] skipped ${file}: ${err.message}\n`);
+        }
       }
     }
   }

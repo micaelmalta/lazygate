@@ -17,13 +17,13 @@ Implemented in-tree against this review. Verified: `npm test` **19 suites / 402 
 |---|---|
 | **§1 Critical/High** | Done except full process sandbox (nsjail/Docker/Firecracker / separate uid + private HOME). Env strip, `inheritEnv: false` in serve, allowlist, `local: true`, vault key not written on serve, OAuth admin-clear + user-default scope, admin audit, dispose leak fix. |
 | **§2 Context** | Done: `describe_tool` / `call_tool`, default `expose: "none"`, idle TTL + LRU budgets, discover/skill caps, hide connect without `access.connect`, prompt-cache docs. |
-| **§3 Remote skills** | Done: `skill://` resources, `read_skill_file`, MCP prompts, group ACLs. Deferred: script→MCP wrappers, publish review / version pins. |
+| **§3 Remote skills** | Done: `skill://` resources, `read_skill_file`, MCP prompts, group ACLs, `sha256` skill body pinning, UI hash-drift warning & acknowledge. Deferred: script→MCP wrappers. |
 | **§4 Routing** | Done: ToolIndex-first auto-activate + fallback, camelCase/aliases/golden tests, optional `namespaceTools`, admin Index-all (shared-scope only). Deferred: embeddings. |
-| **§5 Robustness** | Done: mtime reloads, HTTP re-init, activation signature key, cancelled on timeout, servers.json mtime cache, session active budgets. Deferred: external session store, sampling/elicitation SSE, Prometheus/rate limits. |
-| **§6 Security** | Done: SSRF guards, OAuth bind cookie, deep redaction + LRU, admin-only target/path, disabled checks, TLS docs, safe skill delete, no Google Fonts. |
-| **§7 DX** | Done: git/tarball install docs, `engines.node >= 20`, meta-tool counts aligned (11 / 9 stdio), ~96% claim qualified. Deferred: npm publish. |
+| **§5 Robustness** | Done: composite file-stamp reloads, HTTP re-init & 401 refresh dedup, activation signature & deactivation gen, cancelled on timeout, session active budgets, global child-process budget (`--max-total-children`), Prometheus `/metrics`, auth rate-limit & `--trust-proxy`, `roots/list` / `sampling` / `elicitation` forwarding. Deferred: external session store, upstream HTTP GET SSE streams. |
+| **§6 Security** | Done: SSRF guards + DNS pinning, `POST /oauth/start` CSRF + bind cookie, `secrets.json` encryption + key rotation, deep redaction + pinned server secrets + `run_chain` redaction, admin-only target/path, disabled checks, TLS docs, safe skill delete, `worker_threads` QuickJS isolation. |
+| **§7 DX** | Done: git/tarball install docs, `engines.node >= 22`, meta-tool counts aligned (13 / 11 stdio), ~96% claim qualified. Deferred: npm publish. |
 
-**Still required for hardened multi-tenant production:** sandboxed stdio children, durable session store, npm publish, skill publish review, upstream sampling/elicitation.
+**Still required for multi-replica / untrusted-tenant HA:** OS-level container/VM stdio sandboxing by default (beyond opt-in `LAZYGATE_STDIO_WRAPPER`), external durable session/vault store, and npm publish.
 
 ---
 

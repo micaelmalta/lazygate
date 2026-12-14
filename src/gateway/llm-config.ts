@@ -12,6 +12,7 @@ export interface LlmProviderConfig {
 export interface LlmModelRoute {
   provider: string;
   model: string;
+  groups?: string[];
 }
 
 export interface LlmGatewayConfig {
@@ -31,7 +32,7 @@ const fileSchema = z.object({
   ).refine((providers) => Object.keys(providers).length > 0, "at least one provider is required"),
   models: z.record(
     z.string().min(1),
-    z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict()
+    z.object({ provider: z.string().min(1), model: z.string().min(1), groups: z.array(z.string()).optional() }).strict()
   ).refine((models) => Object.keys(models).length > 0, "at least one model route is required"),
   maxRequestBytes: z.number().int().positive().max(64 * 1024 * 1024).optional(),
 }).strict();

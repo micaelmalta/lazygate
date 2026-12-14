@@ -17,7 +17,7 @@ const STREAM = `event: response.output_text.delta
 data: {"type":"response.output_text.delta","delta":"Hello"}
 
 event: response.completed
-data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}
+data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":1000,"output_tokens":250,"total_tokens":1250,"input_tokens_details":{"cached_tokens":600}}}}
 
 `;
 
@@ -66,7 +66,7 @@ describe("Codex Responses API gateway", () => {
       tokens,
       secrets: new SecretStore(dir, {}),
       profiles: new UserProfileStore(dir),
-      audit: new AuditLog(null),
+      audit: new AuditLog(join(dir, "audit.log")),
       port: 0,
       llmGateway: {
         providers: {
@@ -149,6 +149,28 @@ describe("Codex Responses API gateway", () => {
     });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ data: [{ id: MODEL, object: "model" }] });
+  });
+
+  it("records model-reported token usage and cached tokens for the dashboard UI", async () => {
+    const dashRes = await fetch(`http://127.0.0.1:${gateway.port}/ui/api/dashboard?limit=100`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(dashRes.status).toBe(200);
+    const dash = (await dashRes.json()) as { usage: { llm: any } };
+    expect(dash.usage.llm.calls).toBeGreaterThanOrEqual(2);
+    expect(dash.usage.llm.inputTokens).toBe(dash.usage.llm.calls * 1000);
+    expect(dash.usage.llm.outputTokens).toBe(dash.usage.llm.calls * 250);
+    expect(dash.usage.llm.totalTokens).toBe(dash.usage.llm.calls * 1250);
+    expect(dash.usage.llm.cachedTokens).toBe(dash.usage.llm.calls * 600);
+    expect(dash.usage.llm.cacheHitRate).toBe(60);
+    expect(dash.usage.llm.byModel[0]).toMatchObject({
+      model: MODEL,
+      inputTokens: dash.usage.llm.inputTokens,
+      outputTokens: dash.usage.llm.outputTokens,
+      totalTokens: dash.usage.llm.totalTokens,
+      cachedTokens: dash.usage.llm.cachedTokens,
+      cacheHitRate: 60,
+    });
   });
 });
 

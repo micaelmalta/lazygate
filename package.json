@@ -12,9 +12,13 @@
         "dist",
         "!dist/**/__tests__",
         "!dist/**/*.map",
+        "!dist/**/*.d.ts",
         "config",
         "scripts",
-        "docs"
+        "!scripts/check-pack.mjs",
+        "docs",
+        "!docs/index/**",
+        "!docs/design/**"
     ],
     "repository": {
         "type": "git",
@@ -26,7 +30,7 @@
     },
     "scripts": {
         "clean": "node --eval \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
-        "build": "tsc",
+        "build": "npm run clean && tsc && node --eval \"require('fs').chmodSync('dist/index.js',0o755)\"",
         "dev": "tsx src/index.ts",
         "start": "node dist/index.js",
         "migrate": "node dist/index.js migrate",
@@ -39,7 +43,7 @@
         "benchmark:tasks:cold": "node dist/index.js benchmark --tasks --cold-discovery",
         "pack:check": "node scripts/check-pack.mjs",
         "prepack": "npm run clean && npm run build",
-        "prepublishOnly": "npm run build && npm run pack:check",
+        "prepublishOnly": "npm run clean && npm run build && npm run pack:check",
         "pretest": "tsc",
         "test": "node --experimental-vm-modules --no-warnings=ExperimentalWarning node_modules/.bin/jest",
         "typecheck": "tsc --noEmit"

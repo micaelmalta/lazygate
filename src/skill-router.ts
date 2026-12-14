@@ -8,11 +8,12 @@ import { parseSkillsConfig, reportConfigErrors } from "./config.js";
 import { scoreEntry } from "./scoring.js";
 import { LOG_PREFIX } from "./version.js";
 
-function fileMtimeMs(path: string): number {
+function fileStamp(path: string): string {
   try {
-    return statSync(path).mtimeMs;
+    const st = statSync(path);
+    return st ? `${st.ino ?? 0}:${st.size ?? 0}:${st.mtimeMs}:${st.ctimeMs ?? 0}` : "";
   } catch {
-    return 0;
+    return "";
   }
 }
 
@@ -75,6 +76,8 @@ export interface SkillConfig {
   disabled?: boolean;
   /** Gateway mode: only users in one of these groups can see or install (omit = everyone). */
   groups?: string[];
+  /** Optional pinned SHA-256 hex digest of the skill body (refuses to load if modified). */
+  sha256?: string;
   /**
    * Dynamic MCP prompt: arguments + optional context fetches.
    * Body templates use `{{arg}}` and `{{context.name}}`.
@@ -150,14 +153,18 @@ export function formatSkillUri(skillName: string, relPath: string): string {
 export function parseSkillUri(uri: string): { name: string; relPath: string } | null {
   const m = /^skill:\/\/([^/?#]+)(?:\/(.*))?$/i.exec(uri.trim());
   if (!m) return null;
-  const name = decodeURIComponent(m[1]!);
-  const raw = m[2] ?? "";
-  const relPath = raw
-    .split("/")
-    .filter((p) => p.length > 0)
-    .map((p) => decodeURIComponent(p))
-    .join("/");
-  return { name, relPath };
+  try {
+    const name = decodeURIComponent(m[1]!);
+    const raw = m[2] ?? "";
+    const relPath = raw
+      .split("/")
+      .filter((p) => p.length > 0)
+      .map((p) => decodeURIComponent(p))
+      .join("/");
+    return { name, relPath };
+  } catch {
+    return null;
+  }
 }
 
 function looksLikeText(buf: Buffer, ext: string): boolean {
@@ -273,29 +280,32 @@ function walkSkillFiles(root: string, dir: string, out: string[], depth: number)
 export class SkillRouter {
   private skills: Record<string, SkillConfig>;
   private readonly configPath?: string;
-  /** Last applied (or failed-with-keep) mtime; skip re-read when unchanged. */
-  private configMtime = -1;
+  /** Last applied stamp; skip re-read when unchanged. */
+  private configStamp = "";
+  private lastReloadErrorAt = 0;
 
   constructor(skills: Record<string, SkillConfig>, configPath?: string) {
     this.skills = skills;
     this.configPath = configPath;
-    if (configPath) this.configMtime = fileMtimeMs(configPath);
+    if (configPath) this.configStamp = fileStamp(configPath);
   }
 
-  /** Re-read skills.json when its mtime changes (session-sync rewrites it at session start). */
+  /** Re-read skills.json when its file stamp changes (session-sync rewrites it at session start). */
   reloadFromDisk(): boolean {
     if (!this.configPath) return false;
-    const mtime = fileMtimeMs(this.configPath);
-    if (mtime === this.configMtime) return false;
+    const stamp = fileStamp(this.configPath);
+    if (stamp === this.configStamp) return false;
+    if (this.lastReloadErrorAt && Date.now() - this.lastReloadErrorAt < 1000) return false;
     try {
       const raw = JSON.parse(readFileSync(this.configPath, "utf-8"));
       const { entries, errors } = parseSkillsConfig(raw, this.configPath);
       reportConfigErrors(errors);
       this.skills = entries;
-      this.configMtime = mtime;
+      this.configStamp = stamp;
+      this.lastReloadErrorAt = 0;
       return true;
     } catch (err) {
-      this.configMtime = mtime;
+      this.lastReloadErrorAt = Date.now();
       console.error(
         `${LOG_PREFIX} Could not reload ${this.configPath}: ${(err as Error).message} — keeping previous skills`
       );
@@ -322,24 +332,34 @@ export class SkillRouter {
   }
 
   load(skillName: string, opts: LoadSkillOptions = {}): string {
-    const skill = this.skills[skillName];
+    const skill = Object.hasOwn(this.skills, skillName) ? this.skills[skillName] : undefined;
     if (!skill) {
       throw new Error(
         `Unknown skill: "${skillName}". Available: ${Object.keys(this.skills).join(", ")}`
       );
     }
 
+    const root = skillRootDir(skill);
     // Prefer INSTRUCTIONS.md (body split from SKILL.md) if present
     const instructionsPath = skill.path.replace(/SKILL\.md$/, "INSTRUCTIONS.md");
-    const loadPath = existsSync(instructionsPath) ? instructionsPath : skill.path;
+    const relCandidate = existsSync(instructionsPath) ? relative(root, instructionsPath) : relative(root, skill.path);
+    const loadPath = resolveSkillFilePath(root, relCandidate);
 
     if (!existsSync(loadPath)) {
       throw new Error(`Skill file not found: ${loadPath}`);
     }
 
-    const body = readFileSync(loadPath, "utf-8");
     const maxBytes = opts.maxBytes ?? DEFAULT_SKILL_BODY_MAX_BYTES;
-    const root = skillRootDir(skill);
+    const st = statSync(loadPath);
+    if (st && !st.isFile()) {
+      throw new Error(`Skill file not found: ${loadPath}`);
+    }
+    const hardCap = maxBytes > 0 ? Math.max(maxBytes * 4, 4 * 1024 * 1024) : 16 * 1024 * 1024;
+    if (st && st.size > hardCap) {
+      throw new Error(`Skill file too large (${st.size} bytes): ${formatSkillUri(skillName, relCandidate.split(sep).join("/"))}`);
+    }
+
+    const body = readFileSync(loadPath, "utf-8");
     const rel = relative(root, loadPath).split(sep).join("/") || "SKILL.md";
     return capSkillBody(body, maxBytes, formatSkillUri(skillName, rel));
   }
@@ -349,7 +369,7 @@ export class SkillRouter {
    * Empty when the skill directory is missing.
    */
   listFiles(skillName: string): string[] {
-    const skill = this.skills[skillName];
+    const skill = Object.hasOwn(this.skills, skillName) ? this.skills[skillName] : undefined;
     if (!skill) {
       throw new Error(
         `Unknown skill: "${skillName}". Available: ${Object.keys(this.skills).join(", ")}`
@@ -367,7 +387,7 @@ export class SkillRouter {
    * Throws on unknown skill, path escape, or missing file.
    */
   readFile(skillName: string, relPath: string, opts: { maxBytes?: number } = {}): SkillFileContents {
-    const skill = this.skills[skillName];
+    const skill = Object.hasOwn(this.skills, skillName) ? this.skills[skillName] : undefined;
     if (!skill) {
       throw new Error(
         `Unknown skill: "${skillName}". Available: ${Object.keys(this.skills).join(", ")}`
@@ -375,11 +395,20 @@ export class SkillRouter {
     }
     const root = skillRootDir(skill);
     const abs = resolveSkillFilePath(root, relPath);
-    if (!existsSync(abs) || !statSync(abs).isFile()) {
+    if (!existsSync(abs)) {
       throw new Error(`Skill file not found: ${formatSkillUri(skillName, relPath)}`);
     }
-    const buf = readFileSync(abs);
+    const st = statSync(abs);
+    if (!st.isFile()) {
+      throw new Error(`Skill file not found: ${formatSkillUri(skillName, relPath)}`);
+    }
     const maxBytes = opts.maxBytes ?? DEFAULT_SKILL_FILE_MAX_BYTES;
+    if (maxBytes > 0 && st.size > maxBytes) {
+      throw new Error(
+        `Skill file too large (${st.size} bytes; max ${maxBytes}): ${formatSkillUri(skillName, relPath)}`
+      );
+    }
+    const buf = readFileSync(abs);
     if (maxBytes > 0 && buf.length > maxBytes) {
       throw new Error(
         `Skill file too large (${buf.length} bytes; max ${maxBytes}): ${formatSkillUri(skillName, relPath)}`
@@ -399,7 +428,7 @@ export class SkillRouter {
   }
 
   getConfig(name: string): SkillConfig | undefined {
-    return this.skills[name];
+    return Object.hasOwn(this.skills, name) ? this.skills[name] : undefined;
   }
 
   listAll(): string[] {

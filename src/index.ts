@@ -41,6 +41,26 @@ const SCRIPT_SUBCOMMANDS: Record<string, string> = {
 async function main(): Promise<void> {
   const [, , subcommand, ...rest] = process.argv;
 
+  if (subcommand === "--help" || subcommand === "-h" || subcommand === "help") {
+    console.log(
+      `lazygate v${VERSION} — Lazy-loading MCP broker and OpenAI Responses gateway\n\n` +
+        `Usage:\n` +
+        `  lazygate [options]                 Run as a stdio MCP server (default)\n` +
+        `  lazygate serve [options]           Run the HTTP/LLM gateway & web UI\n` +
+        `  lazygate token <create|list|revoke>\n` +
+        `  lazygate secret <set|list|delete>\n` +
+        `  lazygate oauth <login|logout> <server>\n` +
+        `  lazygate migrate [options]         Import servers/skills from Claude/Cursor/OpenCode\n` +
+        `  lazygate revert [options]          Revert migration\n` +
+        `  lazygate benchmark [options]       Run token-savings & latency benchmarks\n`
+    );
+    return;
+  }
+  if (subcommand === "--version" || subcommand === "-v") {
+    console.log(VERSION);
+    return;
+  }
+
   const loaded = loadEnvFile(ENV_FILE);
   if (loaded.length) console.error(`${LOG_PREFIX} Loaded ${loaded.join(", ")} from ${ENV_FILE}`);
 
@@ -91,6 +111,12 @@ async function runStdio(): Promise<void> {
 
   const manager = new ProcessManager({
     onToolsChanged: notifyToolsChanged,
+    onServerRequest: (_serverName, method, params) => {
+      if (method === "roots/list") return server.listRoots(params as never);
+      if (method === "sampling/createMessage") return server.createMessage(params as never);
+      if (method === "elicitation/create") return server.elicitInput(params as never);
+      return Promise.reject(new Error(`Unsupported method: ${method}`));
+    },
     reservedToolNames: META_TOOL_NAMES,
     // Learn what each server's tools do, so discover_tools can route by them later.
     onServerTools: (name, tools) => {
@@ -111,13 +137,17 @@ async function runStdio(): Promise<void> {
     return broker.callTool(name, args as Record<string, unknown> | undefined);
   });
 
+  let shuttingDown = false;
   const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     connected = false;
     manager.dispose();
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  server.onclose = shutdown;
 
   // Connect first: auto-activation can take minutes (docker build, OAuth) and
   // notifications require a live transport.
@@ -127,7 +157,7 @@ async function runStdio(): Promise<void> {
 
   // Auto-activate servers marked autoActivate: true (in the background)
   for (const [name, cfg] of Object.entries(serverConfigs)) {
-    if (!cfg.autoActivate) continue;
+    if (!cfg.autoActivate || cfg.disabled) continue;
     manager.activate(name, cfg).catch((err) => {
       console.error(`${LOG_PREFIX} Failed to auto-activate "${name}": ${(err as Error).message}`);
     });

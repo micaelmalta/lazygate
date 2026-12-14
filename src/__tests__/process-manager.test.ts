@@ -10,9 +10,37 @@ import { EventEmitter } from "events";
 
 const mockSpawnFn = jest.fn();
 const mockGetAccessTokenFn = jest.fn();
+// The HTTP path lower-cases header names (WHATWG Headers); compare case-insensitively.
+function headerOf(headers: Record<string, string> | undefined, name: string): string | undefined {
+  const want = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers ?? {})) if (k.toLowerCase() === want) return v;
+  return undefined;
+}
+
+// Route pinnedFetch to whatever global.fetch the test installed (tests mock global fetch).
+beforeEach(() => {
+  mockPinnedFetchFn.mockImplementation((url: unknown, init: unknown) =>
+    (globalThis.fetch as unknown as (u: unknown, i: unknown) => Promise<Response>)(url, init)
+  );
+});
+
+// HTTP servers are reached through pinnedFetch (DNS-pinned node:http/https), not global fetch.
+const mockPinnedFetchFn = jest.fn();
 
 jest.unstable_mockModule("child_process", () => ({
   spawn: mockSpawnFn,
+}));
+
+jest.unstable_mockModule("../ssrf.js", () => ({
+  pinnedFetch: mockPinnedFetchFn,
+  UnsafeUrlError: class UnsafeUrlError extends Error {
+    readonly reason: string;
+    constructor(message: string, reason = "private") {
+      super(message);
+      this.name = "UnsafeUrlError";
+      this.reason = reason;
+    }
+  },
 }));
 
 jest.unstable_mockModule("../oauth.js", () => ({
@@ -596,7 +624,7 @@ describe("ProcessManager", () => {
       expect(result[0].serverName).toBe("http-srv");
       const initCall = fetchMock.mock.calls[0];
       const initHeaders = (initCall?.[1] as RequestInit | undefined)?.headers as Record<string, string>;
-      expect(initHeaders.Accept).toBe("application/json, text/event-stream");
+      expect(headerOf(initHeaders, "Accept")).toBe("application/json, text/event-stream");
     });
 
     it("starts OAuth when initialize answers 401 and retries with the token", async () => {
@@ -615,14 +643,14 @@ describe("ProcessManager", () => {
         { force: true, owner: undefined, interactive: true }
       );
       const retryHeaders = (fetchMock.mock.calls[1]?.[1] as RequestInit | undefined)?.headers as Record<string, string>;
-      expect(retryHeaders.Authorization).toBe("Bearer test-token");
+      expect(headerOf(retryHeaders, "Authorization")).toBe("Bearer test-token");
     });
 
     it("sends gateway credentials as headers and reopens the session when they change", async () => {
       mockHttpFlow([{ name: "t", description: "T", inputSchema: {} }]);
       await manager.activate("h", makeHttpConfig(), { headers: { "X-Api-Key": "key-one" } });
       const first = (fetchMock.mock.calls[0]?.[1] as RequestInit).headers as Record<string, string>;
-      expect(first["X-Api-Key"]).toBe("key-one");
+      expect(headerOf(first, "X-Api-Key")).toBe("key-one");
 
       // same credential → no new handshake
       const calls = fetchMock.mock.calls.length;
@@ -633,7 +661,7 @@ describe("ProcessManager", () => {
       mockHttpFlow([{ name: "t", description: "T", inputSchema: {} }]);
       await manager.activate("h", makeHttpConfig(), { headers: { "X-Api-Key": "key-two" } });
       const reopened = fetchMock.mock.calls.slice(calls).map((c) => (c[1] as RequestInit).headers as Record<string, string>);
-      expect(reopened.some((h) => h["X-Api-Key"] === "key-two")).toBe(true);
+      expect(reopened.some((h) => headerOf(h, "X-Api-Key") === "key-two")).toBe(true);
     });
 
     it("stores OAuth tokens per user only for user-scope servers", async () => {
@@ -682,7 +710,7 @@ describe("ProcessManager", () => {
       mockHttpFlow([{ name: "t", description: "T", inputSchema: {} }]);
       await manager.activate("http-srv", makeHttpConfig());
       const listHeaders = (fetchMock.mock.calls[2]?.[1] as RequestInit | undefined)?.headers as Record<string, string>;
-      expect(listHeaders["MCP-Protocol-Version"]).toBe("2024-11-05");
+      expect(headerOf(listHeaders, "MCP-Protocol-Version")).toBe("2024-11-05");
     });
 
     it("parses SSE initialize/tools/list responses", async () => {
@@ -865,7 +893,7 @@ describe("ProcessManager", () => {
         sseRes(
           sseBody(
             { jsonrpc: "2.0", method: "notifications/message", params: {} },
-            { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "match" }] } },
+            { jsonrpc: "2.0", id: 10, result: { content: [{ type: "text", text: "match" }] } },
             { jsonrpc: "2.0", id: 99, result: { content: [{ type: "text", text: "other" }] } }
           )
         )
