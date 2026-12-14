@@ -97,7 +97,14 @@ export class UserVault {
     const ivBuf = Buffer.from(iv, "base64url");
     const tagBuf = Buffer.from(tag, "base64url");
     if (ivBuf.length !== 12 || tagBuf.length !== 16) return undefined;
-    const keys = [this.getKey()];
+    // A misconfigured key fails closed (credentials are simply not returned), as it did on main.
+    let primary: Buffer;
+    try {
+      primary = this.getKey();
+    } catch {
+      return undefined;
+    }
+    const keys = [primary];
     const prev = this.previousKey();
     if (prev) keys.push(prev);
     for (const key of keys) {

@@ -1164,16 +1164,11 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       draining = true;
       clearInterval(sweep);
       for (const s of [...sessions.values()]) closeSession(s);
+      // Sessions are already closed above, so open streams end; drop remaining sockets now
+      // (matches main). A 5 s graceful wait made every close() exceed the test hook timeout.
       await new Promise<void>((r) => {
-        const forceTimer = setTimeout(() => {
-          httpServer.closeAllConnections?.();
-          r();
-        }, 5_000);
-        forceTimer.unref();
-        httpServer.close(() => {
-          clearTimeout(forceTimer);
-          r();
-        });
+        httpServer.close(() => r());
+        httpServer.closeAllConnections?.();
       });
     },
   };

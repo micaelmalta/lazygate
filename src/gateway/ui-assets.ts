@@ -1592,11 +1592,12 @@ export const UI_JS = String.raw`(function () {
           status),
         statsEl,
         rangeEl));
-      llmCard = h("div", { class: "card", style: "display:none" },
+      llmCard = h("div", { class: "card" },
         h("h2", null, "LLM gateway"),
         h("p", { class: "muted" }, "Model-reported token usage and prompt cache hits across /v1/responses calls in this audit window."),
         llmStatsEl,
         llmModelsOut);
+      llmCard.style.display = "none";
       root.appendChild(llmCard);
       root.appendChild(h("div", { class: "card" }, h("h2", null, "Top servers"), serversOut));
       root.appendChild(h("div", { class: "card" }, h("h2", null, "Top tools"), toolsOut));
