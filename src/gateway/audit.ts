@@ -1,7 +1,7 @@
 // src/gateway/audit.ts
 // Append-only JSON-lines audit log. Records who called what — never arguments, results, or secret values.
 
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync } from "fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, renameSync, statSync } from "fs";
 import { createHash } from "crypto";
 import { dirname } from "path";
 
@@ -51,6 +51,14 @@ export interface AuditEvent {
   resultHandleOffered?: boolean;
   /** On get_result rows: the `server.tool` whose response the handle held. */
   resultHandleSource?: string;
+  /** Model-reported input tokens on an LLM gateway /v1/responses call. */
+  llmInputTokens?: number;
+  /** Model-reported output tokens on an LLM gateway /v1/responses call. */
+  llmOutputTokens?: number;
+  /** Model-reported total tokens on an LLM gateway /v1/responses call. */
+  llmTotalTokens?: number;
+  /** Model-reported cached input tokens (prompt cache hits) on an LLM gateway call. */
+  llmCachedTokens?: number;
 }
 
 /** A suggested `responseOptimization.tools` change derived from recent audit rows. */
@@ -281,6 +289,32 @@ export interface ChainUsage {
   nestedCallsPerChain: number;
 }
 
+export interface LlmModelUsage {
+  model: string;
+  calls: number;
+  ok: number;
+  error: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedTokens: number;
+  /** Cached input tokens as a percentage of input tokens (0 when inputTokens is 0). */
+  cacheHitRate: number;
+}
+
+export interface LlmUsageSummary {
+  calls: number;
+  ok: number;
+  error: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedTokens: number;
+  /** Cached input tokens as a percentage of input tokens (0 when inputTokens is 0). */
+  cacheHitRate: number;
+  byModel: LlmModelUsage[];
+}
+
 export interface UsageSummary {
   /** Events included in the summary (MCP tool traffic only). */
   calls: number;
@@ -308,6 +342,8 @@ export interface UsageSummary {
    * excluded from both), how often scripts succeed, and how many upstream calls each one makes.
    */
   chain: ChainUsage;
+  /** Model-reported token usage and prompt cache hits for LLM gateway /v1/responses calls. */
+  llm: LlmUsageSummary;
   from: string | null;
   to: string | null;
   byServer: UsageBucket[];
@@ -319,7 +355,9 @@ export interface UsageSummary {
 
 /** True for MCP session tool traffic (excludes UI admin mutations and auth noise). */
 export function isUsageEvent(e: AuditEvent): boolean {
-  if (!e.tool || !e.session) return false;
+  if (!e.tool) return false;
+  if (e.server === "llm" || e.tool === "responses.input") return true;
+  if (!e.session) return false;
   if (e.session === "ui" || e.session === "mcp") return false;
   return true;
 }
@@ -398,6 +436,14 @@ export function summarizeUsage(events: AuditedEvent[], top = 10): UsageSummary {
   let runChainOk = 0;
   let callToolCalls = 0;
   let nestedCalls = 0;
+  let llmCalls = 0;
+  let llmOk = 0;
+  let llmError = 0;
+  let llmInputTokens = 0;
+  let llmOutputTokens = 0;
+  let llmTotalTokens = 0;
+  let llmCachedTokens = 0;
+  const llmByModel = new Map<string, LlmModelUsage>();
   let from: string | null = null;
   let to: string | null = null;
 
@@ -407,6 +453,33 @@ export function summarizeUsage(events: AuditedEvent[], top = 10): UsageSummary {
     originalTokens += e.originalTokens ?? 0;
     optimizedTokens += e.optimizedTokens ?? 0;
     savedTokens += e.savedTokens ?? 0;
+    if (e.server === "llm" && e.tool === "responses") {
+      const inp = e.llmInputTokens ?? 0;
+      const out = e.llmOutputTokens ?? 0;
+      const tot = e.llmTotalTokens ?? inp + out;
+      const cached = e.llmCachedTokens ?? 0;
+      llmCalls += 1;
+      if (e.ok === false) llmError += 1;
+      else llmOk += 1;
+      llmInputTokens += inp;
+      llmOutputTokens += out;
+      llmTotalTokens += tot;
+      llmCachedTokens += cached;
+      const modelKey = e.target || "(unknown)";
+      let m = llmByModel.get(modelKey);
+      if (!m) {
+        m = { model: modelKey, calls: 0, ok: 0, error: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedTokens: 0, cacheHitRate: 0 };
+        llmByModel.set(modelKey, m);
+      }
+      m.calls += 1;
+      if (e.ok === false) m.error += 1;
+      else m.ok += 1;
+      m.inputTokens += inp;
+      m.outputTokens += out;
+      m.totalTokens += tot;
+      m.cachedTokens += cached;
+      m.cacheHitRate = m.inputTokens ? Math.round((Math.min(m.cachedTokens, m.inputTokens) / m.inputTokens) * 100) : 0;
+    }
     if (e.via === "run_chain") nestedCalls += 1;
     else if (e.tool === "run_chain") {
       runChainCalls += 1;
@@ -461,6 +534,19 @@ export function summarizeUsage(events: AuditedEvent[], top = 10): UsageSummary {
       successRate: runChainCalls ? Math.round((runChainOk / runChainCalls) * 100) : 0,
       nestedCallsPerChain: runChainCalls ? Math.round((nestedCalls / runChainCalls) * 10) / 10 : 0,
     },
+    llm: {
+      calls: llmCalls,
+      ok: llmOk,
+      error: llmError,
+      inputTokens: llmInputTokens,
+      outputTokens: llmOutputTokens,
+      totalTokens: llmTotalTokens,
+      cachedTokens: llmCachedTokens,
+      cacheHitRate: llmInputTokens ? Math.round((Math.min(llmCachedTokens, llmInputTokens) / llmInputTokens) * 100) : 0,
+      byModel: [...llmByModel.values()]
+        .sort((a, b) => b.totalTokens - a.totalTokens || b.calls - a.calls || a.model.localeCompare(b.model))
+        .slice(0, top),
+    },
     from,
     to,
     byServer: ranked(byServer, top),
@@ -479,6 +565,8 @@ export function auditHash(value: unknown): string {
 export const TAIL_BYTES = 1024 * 1024;
 
 export class AuditLog {
+  private tailCache: { key: string; rows: Array<AuditEvent & { ts: string }> } | undefined;
+
   constructor(private readonly path: string | null) {
     if (path) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   }
@@ -486,6 +574,15 @@ export class AuditLog {
   /** Most recent events first; optionally only one user's. Reads at most the last TAIL_BYTES of the file. */
   tail(limit: number, user?: string): Array<AuditEvent & { ts: string }> {
     if (!this.path || !existsSync(this.path)) return [];
+    let stamp = "";
+    try {
+      const st = statSync(this.path);
+      stamp = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    } catch {
+      return [];
+    }
+    const cacheKey = `${stamp}\0${limit}\0${user ?? ""}`;
+    if (this.tailCache?.key === cacheKey) return this.tailCache.rows;
     const out: Array<AuditEvent & { ts: string }> = [];
     let text: string;
     let truncated = false;
@@ -517,12 +614,29 @@ export class AuditLog {
         /* skip a torn line */
       }
     }
+    this.tailCache = { key: cacheKey, rows: out };
     return out;
+  }
+
+  private maybeRotate(): void {
+    if (!this.path) return;
+    try {
+      const st = statSync(this.path);
+      if (st.size < 25 * 1024 * 1024) return;
+      for (let i = 3; i >= 1; i--) {
+        const src = i === 1 ? this.path : `${this.path}.${i - 1}`;
+        const dst = `${this.path}.${i}`;
+        if (existsSync(src)) renameSync(src, dst);
+      }
+    } catch {
+      /* best effort */
+    }
   }
 
   record(e: AuditEvent): void {
     if (!this.path) return;
     try {
+      this.maybeRotate();
       appendFileSync(this.path, JSON.stringify({ ts: new Date().toISOString(), ...e }) + "\n", { mode: 0o600 });
     } catch (err) {
       console.error(`[lazygate] audit write failed: ${(err as Error).message}`);

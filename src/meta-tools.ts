@@ -236,7 +236,7 @@ export function listedMetaTools(includeGateway: boolean): Tool[] {
 
 export const META_TOOL_NAMES = META_TOOLS.map((t) => t.name);
 
-export const QuerySchema = z.object({ query: z.string().min(1, "`query` must be a non-empty string") });
+export const QuerySchema = z.object({ query: z.string().min(1, "`query` must be a non-empty string").max(1000, "`query` is too long") });
 export const ServerNameSchema = z.object({
   server_name: z.string().min(1, "`server_name` must be a non-empty string"),
 });

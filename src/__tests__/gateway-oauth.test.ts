@@ -49,17 +49,33 @@ let alice: string;
 let admin: string;
 const clients: Client[] = [];
 
-/** Walk /oauth/start → confirm (bind cookie) → /oauth/callback with that cookie. */
+/** Walk /oauth/start (GET form + CSRF cookie) → POST /oauth/start (bind cookie) → /oauth/callback. */
 async function completeOAuthFromStartUrl(startUrl: string, code: string): Promise<Response> {
   const state = new URL(startUrl).searchParams.get("state");
   if (!state) throw new Error("start URL missing state");
-  const confirm = await fetch(`${gw.publicUrl}/oauth/start?state=${encodeURIComponent(state)}&confirm=1`, {
+  const startPage = await fetch(`${gw.publicUrl}/oauth/start?state=${encodeURIComponent(state)}`);
+  expect(startPage.status).toBe(200);
+  const csrfCookie = (startPage.headers.get("set-cookie") ?? "").split(";")[0]!;
+  expect(csrfCookie).toMatch(/^lzg_oauth_csrf=/);
+  const html = await startPage.text();
+  const csrfMatch = /name="csrf" value="([^"]+)"/.exec(html);
+  expect(csrfMatch).not.toBeNull();
+  const confirm = await fetch(`${gw.publicUrl}/oauth/start`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Cookie: csrfCookie,
+    },
+    body: new URLSearchParams({ state, csrf: csrfMatch![1]! }).toString(),
     redirect: "manual",
   });
-  expect(confirm.status).toBe(302);
+  expect(confirm.status).toBe(303);
   const setCookie = confirm.headers.get("set-cookie") ?? "";
   expect(setCookie).toMatch(new RegExp(`${OAUTH_BIND_COOKIE}=`));
-  const cookiePair = setCookie.split(";")[0]!;
+  const cookiePair = setCookie
+    .split(/,\s*(?=lzg_oauth)/)
+    .find((c) => c.startsWith(`${OAUTH_BIND_COOKIE}=`))!
+    .split(";")[0]!;
   expect(confirm.headers.get("location")).toMatch(/authorize|example\.com/);
   return fetch(`${gw.publicUrl}/oauth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`, {
     headers: { Cookie: cookiePair },
@@ -248,11 +264,14 @@ describe("UI Connect and /oauth/callback", () => {
     expect(await cb.text()).toMatch(/same browser/i);
   });
 
-  it("shows connecting-as confirmation on /oauth/start", async () => {
+  it("shows connecting-as confirmation on /oauth/start and ignores GET confirm=1", async () => {
     const started = await ui("POST", "/ui/api/connections/github/oauth", alice, {});
     const state = new URL(started.json.authorizationUrl).searchParams.get("state")!;
-    const page = await fetch(`${gw.publicUrl}/oauth/start?state=${encodeURIComponent(state)}`);
+    const page = await fetch(`${gw.publicUrl}/oauth/start?state=${encodeURIComponent(state)}&confirm=1`, {
+      redirect: "manual",
+    });
     expect(page.status).toBe(200);
+    expect(page.headers.get("set-cookie") ?? "").not.toMatch(new RegExp(`${OAUTH_BIND_COOKIE}=`));
     expect(await page.text()).toMatch(/connecting as[\s\S]*alice/i);
   });
 

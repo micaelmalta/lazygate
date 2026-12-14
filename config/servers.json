@@ -24,8 +24,11 @@
       "keywords": ["github", "git", "repo", "issue", "pr", "pull request", "code", "commit"],
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-github"],
-      "env": {
-        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+      "auth": {
+        "scope": "user",
+        "env": {
+          "GITHUB_PERSONAL_ACCESS_TOKEN": "${cred:token}"
+        }
       },
       "autoActivate": false
     },

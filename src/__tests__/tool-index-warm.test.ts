@@ -96,7 +96,7 @@ describe("warmSharedToolIndex", () => {
     const registry = loadRegistry(["--config", join(dir, "servers.json")], dir);
     const secrets = new SecretStore(dir, {});
 
-    const result = await warmSharedToolIndex({ registry, secrets });
+    const result = await warmSharedToolIndex({ registry, secrets, allowStdio: true });
 
     expect(result.indexed.map((x) => x.name)).toEqual(["plain"]);
     expect(result.indexed[0]!.tools).toBeGreaterThan(0);
@@ -128,10 +128,33 @@ describe("warmSharedToolIndex", () => {
     );
     const registry = loadRegistry(["--config", join(dir, "servers.json")], dir);
     const secrets = new SecretStore(dir, {});
-    const result = await warmSharedToolIndex({ registry, secrets });
+    const result = await warmSharedToolIndex({ registry, secrets, allowStdio: true });
     expect(result.indexed).toEqual([]);
     expect(result.failed).toEqual([
       expect.objectContaining({ name: "broken", error: expect.stringMatching(/credential|secret/i) }),
+    ]);
+  });
+
+  it("refuses stdio servers by default when allowStdio is false", async () => {
+    writeFileSync(
+      join(dir, "servers.json"),
+      JSON.stringify({
+        servers: {
+          stdio_srv: {
+            description: "stdio",
+            keywords: ["x"],
+            command: process.execPath,
+            args: [FIXTURE],
+          },
+        },
+      })
+    );
+    const registry = loadRegistry(["--config", join(dir, "servers.json")], dir);
+    const secrets = new SecretStore(dir, {});
+    const result = await warmSharedToolIndex({ registry, secrets, allowStdio: false });
+    expect(result.indexed).toEqual([]);
+    expect(result.failed).toEqual([
+      expect.objectContaining({ name: "stdio_srv", error: expect.stringMatching(/disabled in gateway mode/i) }),
     ]);
   });
 });

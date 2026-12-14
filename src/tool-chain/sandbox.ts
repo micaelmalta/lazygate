@@ -3,6 +3,8 @@
 // reach the host through the `servers` bindings and `console.log`; there is no require,
 // process, fetch or filesystem. Every resource is bounded (see RunLimits).
 
+import { existsSync } from "fs";
+import { Worker } from "worker_threads";
 import {
   getQuickJS,
   type QuickJSContext,
@@ -147,13 +149,149 @@ const BIND_SERVER_SOURCE = `(function (serverName, tools, __call) {
   return obj;
 })`;
 
+const MAX_CONCURRENT_SANDBOXES = 8;
+let activeSandboxes = 0;
+const sandboxWaiters: Array<() => void> = [];
+
+async function acquireSandbox(): Promise<void> {
+  if (activeSandboxes < MAX_CONCURRENT_SANDBOXES) {
+    activeSandboxes++;
+    return;
+  }
+  await new Promise<void>((resolve) => sandboxWaiters.push(resolve));
+  activeSandboxes++;
+}
+
+function releaseSandbox(): void {
+  activeSandboxes = Math.max(0, activeSandboxes - 1);
+  sandboxWaiters.shift()?.();
+}
+
+function resolveWorkerUrl(): URL | undefined {
+  const local = new URL("./worker.js", import.meta.url);
+  if (existsSync(local)) return local;
+  const built = new URL("../../dist/tool-chain/worker.js", import.meta.url);
+  if (existsSync(built)) return built;
+  return undefined;
+}
+
 export async function runCode(input: RunInput): Promise<RunOutput> {
+  await acquireSandbox();
+  try {
+    const workerUrl = resolveWorkerUrl();
+    if (!workerUrl) return await runCodeInProcess(input);
+    return await runCodeInWorker(workerUrl, input);
+  } finally {
+    releaseSandbox();
+  }
+}
+
+async function runCodeInWorker(workerUrl: URL, input: RunInput): Promise<RunOutput> {
+  const limits: RunLimits = { ...DEFAULT_LIMITS, ...input.limits };
+  return new Promise<RunOutput>((resolve) => {
+    const worker = new Worker(workerUrl, {
+      workerData: {
+        code: input.code,
+        bindings: input.bindings,
+        limits,
+      },
+    });
+    let settled = false;
+    let calls = 0;
+    let failedCalls = 0;
+
+    const finish = (output: RunOutput) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      void worker.terminate().catch(() => undefined);
+      resolve(output);
+    };
+
+    const killTimer = setTimeout(() => {
+      finish({
+        logs: "",
+        value: undefined,
+        calls,
+        failedCalls,
+        error: `script exceeded the ${Math.round(limits.deadlineMs / 1000)}s time limit`,
+      });
+    }, limits.deadlineMs + 250);
+    killTimer.unref();
+
+    worker.on("message", (msg: {
+      type?: string;
+      id?: number;
+      server?: string;
+      tool?: string;
+      args?: unknown;
+      timeoutMs?: number;
+      output?: RunOutput;
+      error?: string;
+    }) => {
+      if (settled || !msg || typeof msg !== "object") return;
+      if (msg.type === "done" && msg.output) {
+        finish(msg.output);
+        return;
+      }
+      if (msg.type === "fatal") {
+        finish({
+          logs: "",
+          value: undefined,
+          calls,
+          failedCalls,
+          error: msg.error ?? "sandbox worker failed",
+        });
+        return;
+      }
+      if (msg.type === "call" && typeof msg.id === "number" && typeof msg.server === "string" && typeof msg.tool === "string") {
+        calls++;
+        const callId = msg.id;
+        void input.callTool(msg.server, msg.tool, msg.args, msg.timeoutMs ?? limits.callTimeoutMs).then(
+          (outcome) => {
+            if (outcome.failed) failedCalls++;
+            if (!settled) worker.postMessage({ type: "callResult", id: callId, outcome });
+          },
+          (err) => {
+            failedCalls++;
+            if (!settled) worker.postMessage({ type: "callError", id: callId, error: (err as Error).message });
+          }
+        );
+      }
+    });
+
+    worker.on("error", (err) => {
+      finish({
+        logs: "",
+        value: undefined,
+        calls,
+        failedCalls,
+        error: (err as Error).message,
+      });
+    });
+
+    worker.on("exit", (code) => {
+      if (!settled) {
+        finish({
+          logs: "",
+          value: undefined,
+          calls,
+          failedCalls,
+          error: code === 0 ? "sandbox worker exited unexpectedly" : `sandbox worker exited with code ${code}`,
+        });
+      }
+    });
+  });
+}
+
+export async function runCodeInProcess(input: RunInput): Promise<RunOutput> {
   const limits: RunLimits = { ...DEFAULT_LIMITS, ...input.limits };
   const qjs = await quickjs();
   const runtime: QuickJSRuntime = qjs.newRuntime();
   const started = Date.now();
   let context: QuickJSContext | undefined;
   const handles: QuickJSHandle[] = [];
+  const pendingDeferreds = new Set<QuickJSDeferredPromise>();
   const keep = <T extends QuickJSHandle>(h: T): T => {
     handles.push(h);
     return h;
@@ -228,19 +366,24 @@ export async function runCode(input: RunInput): Promise<RunOutput> {
     // console.log -> capped host-side buffer
     const logFn = keep(
       ctx.newFunction("log", (...args: QuickJSHandle[]) => {
+        if (logTruncated) return;
         const line = args
           .map((a) => {
-            if (ctx.typeof(a) === "string") return ctx.getString(a);
-            const dumped = ctx.dump(a);
-            return typeof dumped === "string" ? dumped : (JSON.stringify(dumped) ?? String(dumped));
+            const t = ctx.typeof(a);
+            if (t === "string") return ctx.getString(a);
+            if (t === "bigint" || t === "function" || t === "symbol") return `[${t}]`;
+            try {
+              const dumped = ctx.dump(a);
+              return typeof dumped === "string" ? dumped : (JSON.stringify(dumped) ?? String(dumped));
+            } catch {
+              return "[unserializable]";
+            }
           })
           .join(" ");
         const size = Buffer.byteLength(line, "utf-8") + 1;
         if (logBytes + size > limits.maxLogBytes) {
-          if (!logTruncated) {
-            logs.push("[log output truncated]");
-            logTruncated = true;
-          }
+          logs.push("[log output truncated]");
+          logTruncated = true;
           return;
         }
         logBytes += size;
@@ -257,13 +400,15 @@ export async function runCode(input: RunInput): Promise<RunOutput> {
         const server = ctx.getString(serverH);
         const tool = ctx.getString(toolH);
         const deferred = ctx.newPromise();
+        pendingDeferreds.add(deferred);
         keep(deferred.handle);
         pendingNested++;
         const done = (payload: unknown): void => {
           pendingNested--;
           if (closed) return;
+          pendingDeferreds.delete(deferred);
           try {
-            settle(deferred, JSON.stringify(payload));
+            settle(deferred, JSON.stringify(payload === undefined ? null : payload));
           } catch {
             /* VM already torn down; nothing left to settle */
           }
@@ -305,8 +450,6 @@ export async function runCode(input: RunInput): Promise<RunOutput> {
         return deferred.handle;
       })
     );
-    ctx.setProp(ctx.global, "__call", callFn);
-
     // servers.<name> objects, built by the in-context helper above.
     const bindFn = keep(ctx.unwrapResult(ctx.evalCode(BIND_SERVER_SOURCE)));
     const serversObj = keep(ctx.newObject());
@@ -340,6 +483,9 @@ export async function runCode(input: RunInput): Promise<RunOutput> {
     // Drive the script: run promise continuations and wait for host calls to settle.
     for (;;) {
       if (interruptReason) throw new RunAbort(interruptReason);
+      if (Date.now() - started > limits.deadlineMs) {
+        throw new RunAbort(`script exceeded ${limits.deadlineMs}ms deadline`);
+      }
       const state = ctx.getPromiseState(promise);
       if (state.type === "rejected") {
         const err = ctx.dump(state.error) as { name?: string; message?: string; stack?: string };
@@ -378,6 +524,14 @@ export async function runCode(input: RunInput): Promise<RunOutput> {
     );
   } finally {
     closed = true;
+    for (const d of pendingDeferreds) {
+      try {
+        if (d.alive) d.dispose();
+      } catch {
+        /* ignore */
+      }
+    }
+    pendingDeferreds.clear();
     for (const h of handles.reverse()) {
       if (h.alive) h.dispose();
     }

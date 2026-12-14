@@ -123,6 +123,8 @@ const SkillSchema = z
     disabled: z.boolean().optional(),
     /** Gateway: only users in one of these groups can see/install (omit = everyone). */
     groups: z.array(z.string()).optional(),
+    /** Optional pinned SHA-256 hex digest of the skill body (refuses to load if modified). */
+    sha256: z.string().regex(/^[0-9a-f]{64}$/i, "sha256 must be a 64-character hex digest").optional(),
     /** Parameterized / runtime-composed MCP prompt (args + optional context fetches). */
     prompt: SkillPromptSchema.optional(),
   })
@@ -151,9 +153,18 @@ function parseEntries<T>(
   const entries: Record<string, T> = {};
   const errors: string[] = [];
   for (const [name, value] of Object.entries(table)) {
+    if (name === "__proto__" || name === "constructor" || name === "prototype") {
+      errors.push(`${source}: ${key}.${name} — reserved property name is not allowed`);
+      continue;
+    }
     const parsed = schema.safeParse(value);
     if (parsed.success) {
-      entries[name] = parsed.data as T;
+      Object.defineProperty(entries, name, {
+        value: parsed.data as T,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     } else {
       const detail = parsed.error.issues
         .map((i) => `${i.path.join(".") || "(entry)"}: ${i.message}`)

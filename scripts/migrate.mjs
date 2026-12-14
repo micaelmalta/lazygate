@@ -28,7 +28,7 @@
 //   node scripts/migrate.mjs --dry-run
 
 import { existsSync, mkdirSync, readdirSync, lstatSync, copyFileSync, readFileSync } from "fs";
-import { resolve, dirname, basename, relative, extname } from "path";
+import { resolve, dirname, basename, relative, extname, sep } from "path";
 import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import {
@@ -70,7 +70,7 @@ const CONFIG_DIR = activeConfigDir();
 // Run everything by default unless specific flags are provided
 const migrateServers = !explicitSkills && !explicitPlugins || has("--servers");
 const migrateSkills  = explicitSkills  || (!explicitPlugins && !has("--servers"));
-const migratePlugins = explicitPlugins || (!explicitSkills  && !has("--servers"));
+const migratePlugins = explicitPlugins || (!explicitSkills && !has("--servers") && (!fromArg || fromArg === "claude"));
 
 // ─── Source registries ─────────────────────────────────────────────────────
 
@@ -118,7 +118,11 @@ function isSecret(key, value) {
   return false;
 }
 
-const envName = (s) => s.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const envName = (s) => {
+  const clean = s.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  return /^[0-9]/.test(clean) ? `_${clean}` : (clean || "_");
+};
 
 // Replace secret-looking header values (e.g. "Authorization: Bearer abc") with ${VAR} refs.
 function extractHeaderSecrets(serverName, headers, secretsToWrite) {
@@ -234,8 +238,14 @@ if (migrateServers) {
 
       const env = {};
       for (const [k, v] of Object.entries(cfg.env ?? {})) {
-        if (isSecret(k, v)) { secretsToWrite[k] = v; env[k] = `\${${k}}`; }
-        else env[k] = v;
+        if (isSecret(k, v) && ENV_KEY_RE.test(k)) {
+          const varName = k in secretsToWrite && secretsToWrite[k] !== v ? `${envName(name)}_${k}` : k;
+          secretsToWrite[varName] = v;
+          env[k] = `\${${varName}}`;
+        } else {
+          if (isSecret(k, v)) console.warn(`  ⚠  Skipping secret extraction for unsafe env key "${k}" on "${name}"`);
+          env[k] = v;
+        }
       }
 
       // Keep user edits (description, keywords, autoActivate, timeouts) across re-runs.
@@ -385,24 +395,26 @@ if (migrateServers) {
   }
 
   // ─── Register context-broker router in ~/.claude.json ───────────────────
-  if (dryRun) {
-    for (const { sourcePath } of sourceEdits) {
-      if (resolve(sourcePath) !== claudeJsonPath) console.log(`\n  Would register ${APP_NAME} in ${sourcePath}`);
-    }
-    console.log("\n--- ~/.claude.json broker entry (dry run) ---");
-    console.log(JSON.stringify({ [APP_NAME]: brokerEntry }, null, 2));
-    console.log("--- (not written) ---");
-  } else {
-    const claudeJson = readJsonFile(claudeJsonPath, {});
-    if (!claudeJson.mcpServers) claudeJson.mcpServers = {};
-    const hadLegacy = BROKER_NAMES.some((n) => n !== APP_NAME && claudeJson.mcpServers[n]);
-    if (!claudeJson.mcpServers[APP_NAME] || hadLegacy) {
-      removeBrokerEntries(claudeJson.mcpServers);
-      claudeJson.mcpServers[APP_NAME] = brokerEntry;
-      writeJsonSafe(claudeJsonPath, claudeJson);
-      console.log(`✓ Registered ${APP_NAME} in ${claudeJsonPath}${hadLegacy ? " (replaced legacy context-broker entry)" : ""}`);
+  if (!fromArg || fromArg === "claude") {
+    if (dryRun) {
+      for (const { sourcePath } of sourceEdits) {
+        if (resolve(sourcePath) !== claudeJsonPath) console.log(`\n  Would register ${APP_NAME} in ${sourcePath}`);
+      }
+      console.log("\n--- ~/.claude.json broker entry (dry run) ---");
+      console.log(JSON.stringify({ [APP_NAME]: brokerEntry }, null, 2));
+      console.log("--- (not written) ---");
     } else {
-      console.log(`  ${APP_NAME} already registered in ${claudeJsonPath} — skipped`);
+      const claudeJson = readJsonFile(claudeJsonPath, {});
+      if (!claudeJson.mcpServers) claudeJson.mcpServers = {};
+      const hadLegacy = BROKER_NAMES.some((n) => n !== APP_NAME && claudeJson.mcpServers[n]);
+      if (!claudeJson.mcpServers[APP_NAME] || hadLegacy) {
+        removeBrokerEntries(claudeJson.mcpServers);
+        claudeJson.mcpServers[APP_NAME] = brokerEntry;
+        writeJsonSafe(claudeJsonPath, claudeJson);
+        console.log(`✓ Registered ${APP_NAME} in ${claudeJsonPath}${hadLegacy ? " (replaced legacy context-broker entry)" : ""}`);
+      } else {
+        console.log(`  ${APP_NAME} already registered in ${claudeJsonPath} — skipped`);
+      }
     }
   }
 }
@@ -542,7 +554,7 @@ if (migratePlugins) {
     for (const skillPath of skillFiles) {
       const skillDir = dirname(skillPath);
       const skillName = basename(skillDir);
-      const rel = relative(pluginsCache, skillDir).split("/");
+      const rel = relative(pluginsCache, skillDir).split(sep);
       const pluginName = rel[1] ?? skillName;
       const key = `${pluginName}:${skillName}`;
 
@@ -554,7 +566,7 @@ if (migratePlugins) {
     // Skills (SKILL.md entries) take priority — don't overwrite with commands
     for (const commandsDir of commandsDirs) {
       const parentDir = dirname(commandsDir);
-      const rel = relative(pluginsCache, parentDir).split("/");
+      const rel = relative(pluginsCache, parentDir).split(sep);
       const pluginName = rel[1] ?? rel[0];
       if (!pluginName) continue;
 
@@ -571,7 +583,7 @@ if (migratePlugins) {
 
     const added   = Object.keys(converted).filter(k => !existingSkills.skills[k]);
     const updated = Object.keys(converted).filter(k =>  existingSkills.skills[k]);
-    const merged  = { skills: { ...existingSkills.skills, ...converted } };
+    const merged  = { ...existingSkills, skills: { ...existingSkills.skills, ...converted } };
 
     console.log(`\nPlugins cache: ${pluginsCache}`);
     console.log(`Skills out:    ${skillsOutPath}`);

@@ -128,6 +128,8 @@ interface TokenSet {
   client_id?: string;
   /** Canonical MCP server URL this token was issued for (RFC 8707). */
   resource?: string;
+  /** Origin of the token_endpoint that issued this token (pinned across refreshes). */
+  token_endpoint_origin?: string;
 }
 
 interface OAuthMeta {
@@ -210,16 +212,18 @@ let tokenKeyCache: Buffer | undefined;
 function tokenKey(): Buffer {
   if (tokenKeyCache) return tokenKeyCache;
   const fromEnv = process.env.LAZYGATE_VAULT_KEY;
+  let candidate: Buffer;
   if (fromEnv) {
-    tokenKeyCache = Buffer.from(fromEnv, "base64");
+    candidate = Buffer.from(fromEnv, "base64");
   } else if (existsSync(TOKEN_KEY_FILE)) {
-    tokenKeyCache = Buffer.from(readFileSync(TOKEN_KEY_FILE, "utf-8").trim(), "base64");
+    candidate = Buffer.from(readFileSync(TOKEN_KEY_FILE, "utf-8").trim(), "base64");
   } else {
-    tokenKeyCache = randomBytes(32);
+    candidate = randomBytes(32);
     mkdirSync(dirname(TOKEN_KEY_FILE), { recursive: true, mode: 0o700 });
-    writeFileSync(TOKEN_KEY_FILE, tokenKeyCache.toString("base64") + "\n", { mode: 0o600 });
+    writeFileSync(TOKEN_KEY_FILE, candidate.toString("base64") + "\n", { mode: 0o600, flag: "wx" });
   }
-  if (tokenKeyCache.length !== 32) throw new Error("Token encryption key must be 32 bytes (base64)");
+  if (candidate.length !== 32) throw new Error("Token encryption key must be 32 bytes (base64)");
+  tokenKeyCache = candidate;
   return tokenKeyCache;
 }
 
@@ -234,11 +238,27 @@ function sealToken(plain: string, aad: string): string {
 function openToken(sealed: string, aad: string): string | undefined {
   try {
     const { v, iv, tag, ct } = JSON.parse(sealed) as { v?: number; iv?: string; tag?: string; ct?: string };
-    if (v !== 1 || !iv || !tag || !ct) return undefined;
-    const d = createDecipheriv("aes-256-gcm", tokenKey(), Buffer.from(iv, "base64url"));
-    d.setAAD(Buffer.from(aad));
-    d.setAuthTag(Buffer.from(tag, "base64url"));
-    return Buffer.concat([d.update(Buffer.from(ct, "base64url")), d.final()]).toString("utf-8");
+    if (v !== 1 || !iv || !tag || typeof ct !== "string") return undefined;
+    const ivBuf = Buffer.from(iv, "base64url");
+    const tagBuf = Buffer.from(tag, "base64url");
+    if (ivBuf.length !== 12 || tagBuf.length !== 16) return undefined;
+    const keys = [tokenKey()];
+    const prevRaw = process.env.LAZYGATE_VAULT_KEY_PREVIOUS;
+    if (prevRaw) {
+      const prev = Buffer.from(prevRaw, "base64");
+      if (prev.length === 32) keys.push(prev);
+    }
+    for (const key of keys) {
+      try {
+        const d = createDecipheriv("aes-256-gcm", key, ivBuf, { authTagLength: 16 });
+        d.setAAD(Buffer.from(aad));
+        d.setAuthTag(tagBuf);
+        return Buffer.concat([d.update(Buffer.from(ct, "base64url")), d.final()]).toString("utf-8");
+      } catch {
+        /* try next key */
+      }
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -274,9 +294,18 @@ function saveToken(serverName: string, token: TokenSet, owner?: string): void {
   const path = tokenPath(serverName, owner);
   const sealed = sealToken(JSON.stringify(token), tokenAad(serverName, owner));
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, sealed + "\n", { mode: 0o600 });
-  renameSync(tmp, path);
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(tmp, sealed + "\n", { mode: 0o600, flag: "wx" });
+  try {
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* best effort */
+    }
+    throw err;
+  }
 }
 
 /** Whether a non-expired (or refreshable) token is on disk for this server/owner. */
@@ -319,12 +348,22 @@ function movePrivateFile(from: string, to: string): void {
 
 /**
  * Move on-disk OAuth client registration + tokens when a catalog server is renamed.
- * Shared tokens and per-user tokens under tokens/users/<owner>/ are both updated.
+ * Shared tokens and per-user tokens under tokens/users/<owner>/ are both updated,
+ * re-sealing encrypted tokens under the new server's AAD.
  */
 export function renameStoredServer(oldName: string, newName: string): void {
   if (oldName === newName) return;
   movePrivateFile(clientPath(oldName), clientPath(newName));
-  movePrivateFile(tokenPath(oldName), tokenPath(newName));
+  const moveTokenFile = (owner?: string) => {
+    const tok = loadToken(oldName, owner);
+    if (tok) {
+      saveToken(newName, tok, owner);
+      clearStoredToken(oldName, owner);
+    } else {
+      movePrivateFile(tokenPath(oldName, owner), tokenPath(newName, owner));
+    }
+  };
+  moveTokenFile();
   const usersRoot = resolve(TOKEN_DIR, "users");
   if (!existsSync(usersRoot)) return;
   let owners: string[] = [];
@@ -333,8 +372,14 @@ export function renameStoredServer(oldName: string, newName: string): void {
   } catch {
     return;
   }
-  for (const owner of owners) {
-    movePrivateFile(tokenPath(oldName, owner), tokenPath(newName, owner));
+  for (const rawOwner of owners) {
+    let owner = rawOwner;
+    try {
+      owner = decodeURIComponent(rawOwner);
+    } catch {
+      /* keep raw */
+    }
+    moveTokenFile(owner);
   }
 }
 
@@ -706,9 +751,17 @@ async function startCallbackServer(
   try {
     const v6 = createServer(handler);
     await listenOn(v6, addr.port, "::1");
+    v6.on("error", (err) => {
+      if (!done) waitReject(err);
+    });
     servers.push(v6);
-  } catch {
-    /* IPv6 unavailable or port taken — fine */
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EADDRINUSE" && strictPort) {
+      close();
+      throw new Error(`IPv6 loopback port ${addr.port} is already in use`);
+    }
+    /* IPv6 unavailable (EADDRNOTAVAIL / EAFNOSUPPORT) — fine */
   }
 
   primary.on("error", (err) => {
@@ -845,7 +898,7 @@ export function getAccessToken(
   config: OAuthConfig = {},
   opts: GetAccessTokenOptions = {}
 ): Promise<string> {
-  const key = `${opts.owner ?? ""}\u0000${serverName}`;
+  const key = `${opts.owner ?? ""}\u0000${serverName}\u0000${opts.force ? "1" : "0"}\u0000${opts.interactive === false ? "0" : "1"}`;
   const existing = inFlight.get(key);
   if (existing) return existing;
   const p = obtainAccessToken(serverName, serverUrl, config, opts).finally(() => {
@@ -889,19 +942,27 @@ async function obtainAccessToken(
     configured.clientId ?? token?.client_id ?? loadClient(serverName)?.client_id;
 
   if (token?.refresh_token && clientIdForRefresh) {
-    console.error(`[oauth] Refreshing token for ${serverName}...`);
-    try {
-      const refreshed = await refreshToken(
-        meta.token_endpoint,
-        clientAuthFor(serverName, clientIdForRefresh, configured, meta),
-        token.refresh_token,
-        resource,
-        discovery.fetch
+    const currentOrigin = new URL(meta.token_endpoint).origin;
+    if (token.token_endpoint_origin && token.token_endpoint_origin !== currentOrigin) {
+      console.error(
+        `[oauth] Refusing refresh for ${serverName}: token_endpoint origin changed (${token.token_endpoint_origin} → ${currentOrigin})`
       );
-      saveToken(serverName, refreshed, owner);
-      return refreshed.access_token;
-    } catch (err) {
-      console.error(`[oauth] Refresh failed: ${(err as Error).message} — re-authorizing`);
+    } else {
+      console.error(`[oauth] Refreshing token for ${serverName}...`);
+      try {
+        const refreshed = await refreshToken(
+          meta.token_endpoint,
+          clientAuthFor(serverName, clientIdForRefresh, configured, meta),
+          token.refresh_token,
+          resource,
+          discovery.fetch
+        );
+        refreshed.token_endpoint_origin = currentOrigin;
+        saveToken(serverName, refreshed, owner);
+        return refreshed.access_token;
+      } catch (err) {
+        console.error(`[oauth] Refresh failed: ${(err as Error).message} — re-authorizing`);
+      }
     }
   }
 
@@ -1091,6 +1152,7 @@ export async function finishRemoteAuthorization(
     pending.resource,
     pending.fetch
   );
+  fresh.token_endpoint_origin = new URL(pending.tokenEndpoint).origin;
   saveToken(pending.serverName, fresh, pending.owner);
   console.error(
     `[oauth] ${pending.serverName} authorized` + (pending.owner ? ` for ${pending.owner}` : " (shared)")
@@ -1098,11 +1160,13 @@ export async function finishRemoteAuthorization(
   return { serverName: pending.serverName, owner: pending.owner };
 }
 
-/** Confirmation page before redirecting to the IdP (binds the flow to this browser via cookie). */
+/** Confirmation page before redirecting to the IdP (POST-only form binds the flow to this browser). */
 export function oauthStartPage(opts: {
   serverName: string;
   owner?: string;
   confirmUrl: string;
+  state: string;
+  csrfToken: string;
   uiUrl?: string;
 }): string {
   const who = opts.owner ? escapeHtml(opts.owner) : "a shared gateway connection";
@@ -1112,7 +1176,11 @@ export function oauthStartPage(opts: {
     `<body style="font:14px system-ui;max-width:420px;margin:60px auto">` +
     `<h2>Connect “${escapeHtml(opts.serverName)}”</h2>` +
     `<p>You are connecting as <strong>${who}</strong>. Continue only if that is you.</p>` +
-    `<p><a href="${escapeHtml(opts.confirmUrl)}" style="display:inline-block;padding:8px 14px;background:#111;color:#fff;text-decoration:none;border-radius:4px">Continue</a></p>` +
+    `<form method="POST" action="${escapeHtml(opts.confirmUrl)}">` +
+    `<input type="hidden" name="state" value="${escapeHtml(opts.state)}">` +
+    `<input type="hidden" name="csrf" value="${escapeHtml(opts.csrfToken)}">` +
+    `<button type="submit" style="display:inline-block;padding:8px 14px;background:#111;color:#fff;border:0;border-radius:4px;cursor:pointer;font:inherit">Continue</button>` +
+    `</form>` +
     link +
     `</body></html>`
   );

@@ -7,49 +7,120 @@ import { isIP } from "net";
 import http from "http";
 import https from "https";
 
+export type UnsafeUrlReason = "invalid_url" | "protocol" | "dns" | "loopback" | "metadata" | "private";
+
 export class UnsafeUrlError extends Error {
-  constructor(message: string) {
+  readonly reason: UnsafeUrlReason;
+  constructor(message: string, reason: UnsafeUrlReason = "private") {
     super(message);
     this.name = "UnsafeUrlError";
+    this.reason = reason;
   }
 }
 
-function ipv4Mapped(ip: string): string | undefined {
-  if (isIP(ip) !== 6) return undefined;
-  const mapped = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/.exec(new URL(`http://[${ip}]`).hostname);
-  if (!mapped) return undefined;
-  const high = parseInt(mapped[1], 16);
-  const low = parseInt(mapped[2], 16);
-  return [high >> 8, high & 255, low >> 8, low & 255].join(".");
+function parseIpv6(ip: string): bigint | undefined {
+  const v = normalizeIp(ip).split("%")[0]!;
+  if (!v.includes(":")) return undefined;
+  let normalized = v;
+  // Handle embedded IPv4 suffix (e.g. ::ffff:127.0.0.1 or ::127.0.0.1)
+  const lastColon = normalized.lastIndexOf(":");
+  const tail = normalized.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    if (isIP(tail) !== 4) return undefined;
+    const octets = tail.split(".").map(Number);
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = normalized.split("::");
+  if (halves.length > 2) return undefined;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves[1] !== undefined ? (halves[1] ? halves[1].split(":") : []) : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return undefined;
+  const groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+  if (groups.length !== 8) return undefined;
+  let out = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return undefined;
+    out = (out << 16n) | BigInt(parseInt(g, 16));
+  }
+  return out;
 }
 
-/** True for 127.0.0.0/8 and ::1 (including IPv4-mapped). */
+function ipv4FromUint32(n: bigint): string {
+  return [Number((n >> 24n) & 0xffn), Number((n >> 16n) & 0xffn), Number((n >> 8n) & 0xffn), Number(n & 0xffn)].join(".");
+}
+
+function embeddedIpv4(ip: string): string | undefined {
+  const v6 = parseIpv6(ip);
+  if (v6 === undefined) return undefined;
+  const prefix96 = v6 >> 32n;
+  // ::ffff:0:0/96 (IPv4-mapped), ::/96 (IPv4-compatible, excluding :: and ::1), ::ffff:0:0:0/96 (IPv4-translated), 64:ff9b::/96 (NAT64)
+  if (prefix96 === 0xffffn || (prefix96 === 0n && v6 > 1n) || prefix96 === 0xffff_0000_0000n || prefix96 === 0x0064_ff9b_0000_0000_0000_0000n) {
+    return ipv4FromUint32(v6 & 0xffff_ffffn);
+  }
+  // 2002::/16 (6to4 embeds IPv4 in bits 16..47)
+  if ((v6 >> 112n) === 0x2002n) {
+    return ipv4FromUint32((v6 >> 80n) & 0xffff_ffffn);
+  }
+  return undefined;
+}
+
+/** True for 127.0.0.0/8 and ::1 (including IPv4-mapped/compatible). */
 export function isLoopbackAddress(ip: string): boolean {
-  const mapped = ipv4Mapped(ip);
+  const mapped = embeddedIpv4(ip);
   if (mapped) return isLoopbackAddress(mapped);
   const v = normalizeIp(ip);
   if (v.includes(":")) {
-    return v === "::1" || v === "0:0:0:0:0:0:0:1";
+    return parseIpv6(v) === 1n;
   }
+  if (isIP(v) !== 4) return false;
   return Number(v.split(".")[0]) === 127;
 }
 
-/** Private, link-local, or unique-local (not loopback). */
+function isMetadataAddress(ip: string): boolean {
+  const mapped = embeddedIpv4(ip);
+  if (mapped) return isMetadataAddress(mapped);
+  const v = normalizeIp(ip);
+  if (v.includes(":")) {
+    const v6 = parseIpv6(v);
+    if (v6 === undefined) return false;
+    // fe80::/10 link-local and fd00:ec2::254 (AWS IPv6 metadata)
+    if ((v6 >> 118n) === 0x3fan) return true;
+    return v6 === 0xfd00_0ec2_0000_0000_0000_0000_0000_0254n;
+  }
+  if (isIP(v) !== 4) return false;
+  const [a, b] = v.split(".").map(Number);
+  // 169.254.0.0/16 (AWS/GCP/Azure/ECS metadata & link-local) and 100.100.100.200 (Alibaba metadata)
+  return (a === 169 && b === 254) || v === "100.100.100.200";
+}
+
+/** Private, link-local, unspecified, multicast, or special-purpose (not loopback). */
 export function isPrivateOrLinkLocal(ip: string): boolean {
-  const mapped = ipv4Mapped(ip);
+  const mapped = embeddedIpv4(ip);
   if (mapped) return isPrivateOrLinkLocal(mapped);
   const v = normalizeIp(ip);
   if (v.includes(":")) {
-    // fe80::/10 link-local, fc00::/7 unique-local
-    if (/^fe[89ab]/.test(v)) return true;
-    if (v.startsWith("fc") || v.startsWith("fd")) return true;
+    const v6 = parseIpv6(v);
+    if (v6 === undefined) return true;
+    if (v6 === 0n) return true; // :: unspecified
+    if ((v6 >> 118n) === 0x3fan) return true; // fe80::/10 link-local
+    if ((v6 >> 121n) === 0x7en) return true; // fc00::/7 unique-local
+    if ((v6 >> 118n) === 0x3fbn) return true; // fec0::/10 deprecated site-local
+    if ((v6 >> 120n) === 0xffn) return true; // ff00::/8 multicast
+    if ((v6 >> 96n) === 0x2001_0000n) return true; // 2001::/32 Teredo
+    if ((v6 >> 80n) === 0x0064_ff9b_0001n) return true; // 64:ff9b:1::/48 local-use NAT64
     return false;
   }
+  if (isIP(v) !== 4) return true;
   const [a, b] = v.split(".").map(Number);
   if (isPrivateIPv4(v)) return true;
   if (a === 169 && b === 254) return true; // link-local / cloud metadata
-  if (a === 0) return true;
+  if (a === 0) return true; // 0.0.0.0/8 this-network
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a >= 224) return true; // multicast (224.0.0.0/4) & reserved/broadcast (240.0.0.0/4)
   return false;
 }
 
@@ -99,51 +170,55 @@ export async function resolveSafeUrl(urlString: string, opts: SafeUrlOptions = {
   try {
     url = new URL(urlString);
   } catch {
-    throw new UnsafeUrlError(`Invalid URL: ${urlString}`);
+    throw new UnsafeUrlError(`Invalid URL: ${urlString}`, "invalid_url");
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new UnsafeUrlError(`Refusing non-HTTP(S) URL (${url.protocol})`);
+    throw new UnsafeUrlError(`Refusing non-HTTP(S) URL (${url.protocol})`, "protocol");
   }
 
   const loopbackHost = isLoopbackHostname(url.hostname);
   if (url.protocol === "http:" && !loopbackHost) {
-    throw new UnsafeUrlError(`Refusing non-HTTPS URL to ${url.hostname} (use https)`);
+    throw new UnsafeUrlError(`Refusing non-HTTPS URL to ${url.hostname} (use https)`, "protocol");
   }
 
   const host = url.hostname.replace(/^\[|\]$/g, "");
-  let address: string;
+  let records: { address: string; family: number }[];
   if (isIP(host)) {
-    address = host;
+    records = [{ address: host, family: isIP(host) }];
   } else {
     try {
-      const r = await lookup(host, { verbatim: true });
-      address = r.address;
+      records = await lookup(host, { all: true, verbatim: true });
+      if (!records.length) throw new Error("empty DNS answer");
     } catch (err) {
-      throw new UnsafeUrlError(`DNS lookup failed for ${host}: ${(err as Error).message}`);
+      throw new UnsafeUrlError(`DNS lookup failed for ${host}: ${(err as Error).message}`, "dns");
     }
   }
-  const family = isIP(address) === 6 ? 6 : 4;
 
-  if (loopbackHost) {
-    if (!isLoopbackAddress(address)) {
-      throw new UnsafeUrlError(`Loopback host ${host} resolved to non-loopback ${address}`);
+  for (const r of records) {
+    const address = r.address;
+    if (loopbackHost) {
+      if (!isLoopbackAddress(address)) {
+        throw new UnsafeUrlError(`Loopback host ${host} resolved to non-loopback ${address}`, "loopback");
+      }
+      continue;
     }
-    return { url, address, family };
+
+    const bare = embeddedIpv4(address) ?? normalizeIp(address);
+    if (isMetadataAddress(bare)) {
+      throw new UnsafeUrlError(`Refusing URL resolving to cloud metadata address (${address})`, "metadata");
+    }
+    if (isLoopbackAddress(address)) {
+      throw new UnsafeUrlError(`Refusing URL resolving to loopback address (${address})`, "loopback");
+    }
+    const trustedPrivateOrigin = url.protocol === "https:" &&
+      opts.privateOrigins?.includes(url.origin) && isPrivateIPv4(bare);
+    if (isPrivateOrLinkLocal(bare) && !opts.allowPrivate && !trustedPrivateOrigin) {
+      throw new UnsafeUrlError(`Refusing URL resolving to private/link-local address (${address})`, "private");
+    }
   }
 
-  const bare = ipv4Mapped(address) ?? (family === 6 ? new URL(`http://[${address}]`).hostname.slice(1, -1) : address);
-  if (ALWAYS_BLOCKED.has(bare)) {
-    throw new UnsafeUrlError(`Refusing URL resolving to private/link-local address (${address})`);
-  }
-  if (isLoopbackAddress(address)) {
-    throw new UnsafeUrlError(`Refusing URL resolving to private/link-local address (${address})`);
-  }
-  const trustedPrivateOrigin = url.protocol === "https:" &&
-    opts.privateOrigins?.includes(url.origin) && isPrivateIPv4(bare);
-  if (isPrivateOrLinkLocal(bare) && !opts.allowPrivate && !trustedPrivateOrigin) {
-    throw new UnsafeUrlError(`Refusing URL resolving to private/link-local address (${address})`);
-  }
-  return { url, address, family };
+  const first = records[0]!;
+  return { url, address: first.address, family: isIP(first.address) === 6 ? 6 : 4 };
 }
 
 export async function assertSafeUrl(urlString: string, opts: SafeUrlOptions = {}): Promise<URL> {
@@ -189,8 +264,26 @@ export function assertTokenEndpointMatchesIssuer(
  */
 export async function safeFetch(input: string | URL, init?: RequestInit): Promise<Response> {
   const href = typeof input === "string" ? input : input.href;
-  await assertSafeUrl(href);
-  return fetch(href, { ...init, redirect: "manual" });
+  const headers: Record<string, string> = {};
+  if (init?.headers) {
+    new Headers(init.headers).forEach((v, k) => {
+      headers[k] = v;
+    });
+  }
+  let body: string | Buffer | undefined;
+  if (typeof init?.body === "string" || Buffer.isBuffer(init?.body)) {
+    body = init.body;
+  } else if (init?.body instanceof Uint8Array) {
+    body = Buffer.from(init.body);
+  } else if (init?.body != null) {
+    body = String(init.body);
+  }
+  return pinnedFetch(href, {
+    method: init?.method,
+    headers,
+    body,
+    signal: init?.signal ?? undefined,
+  });
 }
 
 const PINNED_MAX_BYTES = 4 * 1024 * 1024;
@@ -202,13 +295,15 @@ const PINNED_MAX_BYTES = 4 * 1024 * 1024;
  */
 export async function pinnedFetch(
   urlString: string,
-  init: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal } = {},
-  opts: SafeUrlOptions = {}
+  init: { method?: string; headers?: Record<string, string>; body?: string | Buffer; signal?: AbortSignal } = {},
+  opts: SafeUrlOptions & { maxBytes?: number } = {}
 ): Promise<Response> {
   const target = await resolveSafeUrl(urlString, opts);
   const { url, address, family } = target;
   const mod = url.protocol === "https:" ? https : http;
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  const signal = init.signal ?? AbortSignal.timeout(30_000);
+  const maxBytes = opts.maxBytes ?? PINNED_MAX_BYTES;
 
   return new Promise<Response>((resolve, reject) => {
     const req = mod.request(
@@ -220,7 +315,7 @@ export async function pinnedFetch(
         method: init.method ?? "GET",
         agent: false,
         headers: init.headers,
-        signal: init.signal,
+        signal,
         // Pin: every connection attempt uses the validated address.
         lookup: ((_host: string, options: { all?: boolean }, cb: (...args: unknown[]) => void) => {
           if (options?.all) cb(null, [{ address, family }]);
@@ -233,7 +328,7 @@ export async function pinnedFetch(
         let size = 0;
         res.on("data", (c: Buffer) => {
           size += c.length;
-          if (size > PINNED_MAX_BYTES) {
+          if (size > maxBytes) {
             req.destroy(new Error("Response body too large"));
             return;
           }

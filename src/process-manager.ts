@@ -6,13 +6,14 @@ import { spawn, ChildProcess } from "child_process";
 import { mkdtempSync, realpathSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join, relative, isAbsolute } from "path";
+import { StringDecoder } from "string_decoder";
 import { configDir } from "./paths.js";
 import { ServerConfig, OAuthConfig, effectiveAuthScope } from "./router.js";
 import { getAccessToken } from "./oauth.js";
 import { VERSION, LOG_PREFIX } from "./version.js";
 import { buildChildEnv, resolveInheritEnv } from "./child-env.js";
 import { assertStdioCommandAllowed } from "./stdio-policy.js";
-import { assertSafeUrl, safeFetch } from "./ssrf.js";
+import { pinnedFetch, UnsafeUrlError } from "./ssrf.js";
 import {
   bareToolName,
   exposedToolName,
@@ -67,7 +68,15 @@ function toRpcError(e: { message?: string; code?: number; data?: unknown } | und
 
 type JsonObject = Record<string, unknown>;
 
-function parseSseBlock(block: string): unknown | undefined {
+const MAX_STDIO_BUFFER_BYTES = 32 * 1024 * 1024;
+const MAX_TOOL_PAGES = 50;
+const MAX_PAGINATED_TOOLS = 5000;
+
+function isPlainObject(v: unknown): v is JsonObject {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function parseSseBlock(block: string): JsonObject | undefined {
   const dataLines = block
     .split(/\r?\n/)
     .filter((l) => l.startsWith("data:"))
@@ -76,7 +85,8 @@ function parseSseBlock(block: string): unknown | undefined {
   const payload = dataLines.join("\n").trim();
   if (!payload || payload === "[DONE]") return undefined;
   try {
-    return JSON.parse(payload);
+    const parsed = JSON.parse(payload);
+    return isPlainObject(parsed) ? parsed : undefined;
   } catch {
     return undefined; // ignore non-JSON data
   }
@@ -159,7 +169,8 @@ export async function readMcpHttpResponse(
   }
 
   try {
-    return JSON.parse(text);
+    const parsed = JSON.parse(text);
+    return isPlainObject(parsed) ? parsed : {};
   } catch {
     throw new Error(`Non-JSON MCP HTTP response (${ct || "unknown content-type"})`);
   }
@@ -293,6 +304,28 @@ export interface ProcessManagerOptions {
    * Per-server `namespaceTools: true|false` always wins. Default false.
    */
   namespaceTools?: boolean;
+  /** Shared global budget capping total active stdio child processes across all sessions. */
+  globalChildBudget?: GlobalChildBudget;
+  /** Forward server→client requests (roots/list, sampling/createMessage, elicitation/create). */
+  onServerRequest?: (serverName: string, method: string, params: unknown) => Promise<unknown>;
+}
+
+/** Shared counter enforcing a global limit on active stdio child processes (`0` = unlimited). */
+export class GlobalChildBudget {
+  private count = 0;
+  constructor(readonly max: number) {}
+  get active(): number {
+    return this.count;
+  }
+  acquire(serverName: string): void {
+    if (this.max > 0 && this.count >= this.max) {
+      throw new Error(`Global stdio child process limit (${this.max}) reached while activating "${serverName}"`);
+    }
+    this.count++;
+  }
+  release(): void {
+    this.count = Math.max(0, this.count - 1);
+  }
 }
 
 /**
@@ -325,8 +358,15 @@ export class ProcessManager {
   private activating = new Map<string, Promise<MCPTool[]>>();
   /** In-flight HTTP session re-inits (one per server name). */
   private httpReinit = new Map<string, Promise<void>>();
+  /** In-flight HTTP 401 OAuth refreshes (one per server name). */
+  private httpRefresh = new Map<string, Promise<void>>();
   /** Stdio children spawned but not yet in `active` (handshake still in flight). */
-  private pendingStdio = new Map<string, ChildProcess>();
+  private pendingStdio = new Set<ChildProcess>();
+  /** Incremented by deactivate(name) so in-flight activations are aborted instead of resurrecting. */
+  private deactivationGen = new Map<string, number>();
+  /** Coalesces bursts of notifications/tools/list_changed per child. */
+  private refreshingStdio = new Set<ChildProcess>();
+  private refreshDirty = new Set<ChildProcess>();
   // Keyed by child process so IDs are scoped per-child and never collide
   private pendingRequests = new Map<ChildProcess, Map<number, {
     resolve: (val: unknown) => void;
@@ -334,8 +374,11 @@ export class ProcessManager {
   }>>();
   // Per-child stdout buffers — avoids a new listener per sendRequest call
   private stdoutBuffers = new Map<ChildProcess, string>();
+  private stdoutDecoders = new Map<ChildProcess, StringDecoder>();
   // Per-child monotonic request counter
   private requestIds = new Map<ChildProcess, number>();
+  /** In-flight tool calls per server name — prevents idle/LRU eviction mid-call. */
+  private inFlightCalls = new Map<string, number>();
   /** Set by `dispose()`; in-flight activations must not call `active.set` afterwards. */
   private disposed = false;
   /** Periodic idle-TTL sweep; cleared by `dispose()`. */
@@ -358,6 +401,9 @@ export class ProcessManager {
   private readonly maxActiveServers: number;
   private readonly maxActiveTools: number;
   private readonly namespaceToolsDefault: boolean;
+  private readonly globalChildBudget?: GlobalChildBudget;
+  private readonly onServerRequest?: (serverName: string, method: string, params: unknown) => Promise<unknown>;
+  private readonly childBudgetHeld = new WeakSet<ChildProcess>();
 
   constructor(opts: ProcessManagerOptions = {}) {
     this.owner = opts.owner;
@@ -376,6 +422,8 @@ export class ProcessManager {
     this.maxActiveServers = opts.maxActiveServers ?? DEFAULT_MAX_ACTIVE_SERVERS;
     this.maxActiveTools = opts.maxActiveTools ?? DEFAULT_MAX_ACTIVE_TOOLS;
     this.namespaceToolsDefault = opts.namespaceTools === true;
+    this.globalChildBudget = opts.globalChildBudget;
+    this.onServerRequest = opts.onServerRequest;
     if (this.idleTtlMs > 0) {
       const every = Math.min(60_000, Math.max(1_000, this.idleTtlMs / 2));
       this.idleTimer = setInterval(() => this.sweepIdle(), every);
@@ -402,6 +450,7 @@ export class ProcessManager {
     const cutoff = Date.now() - this.idleTtlMs;
     const dropped: string[] = [];
     for (const name of this.listActive()) {
+      if ((this.inFlightCalls.get(name) ?? 0) > 0) continue;
       if (this.lastUsedAt(name) < cutoff) {
         console.error(`${LOG_PREFIX} idle TTL: deactivating "${name}"`);
         this.deactivate(name);
@@ -413,7 +462,7 @@ export class ProcessManager {
 
   /**
    * Evict LRU servers until under `maxActiveServers` / `maxActiveTools`.
-   * Never evicts `protect` (typically the server just activated).
+   * Never evicts `protect` (typically the server just activated) or servers with in-flight calls.
    */
   private enforceBudgets(protect?: string): void {
     if (this.disposed) return;
@@ -430,7 +479,7 @@ export class ProcessManager {
 
     while (overBudget()) {
       const victims = this.listActive()
-        .filter((n) => n !== protect)
+        .filter((n) => n !== protect && (this.inFlightCalls.get(n) ?? 0) === 0)
         .sort((a, b) => this.lastUsedAt(a) - this.lastUsedAt(b));
       if (victims.length === 0) break;
       const victim = victims[0]!;
@@ -522,9 +571,10 @@ export class ProcessManager {
     }
     this.activating.clear();
     this.httpReinit.clear();
+    this.httpRefresh.clear();
     for (const name of this.listActive()) this.deactivate(name);
     const reason = new Error("ProcessManager disposed");
-    for (const [, child] of this.pendingStdio) {
+    for (const child of this.pendingStdio) {
       this.disposeChild(child, reason);
     }
     this.pendingStdio.clear();
@@ -590,9 +640,7 @@ export class ProcessManager {
       this.deactivate(name);
     }
     if (this.activeHttp.has(name)) {
-      const http = this.activeHttp.get(name)!;
-      this.touch(name);
-      return this.exposeTools(name, http.tools, http.namespaced);
+      this.deactivate(name);
     }
 
     if (!config.command) {
@@ -614,15 +662,25 @@ export class ProcessManager {
     const [spawnCmd, ...spawnArgs] = this.stdioWrapper.length
       ? [...this.stdioWrapper, config.command, ...(config.args ?? [])]
       : [config.command, ...(config.args ?? [])];
-    const child = spawn(spawnCmd, spawnArgs, {
-      cwd: this.scratchDirectory(),
-      env: buildChildEnv(process.env, this.effectiveInheritEnv(config), env),
-    }) as ChildProcess;
+    this.globalChildBudget?.acquire(name);
+    let child: ChildProcess;
+    try {
+      child = spawn(spawnCmd, spawnArgs, {
+        cwd: this.scratchDirectory(),
+        env: buildChildEnv(process.env, this.effectiveInheritEnv(config), env),
+      }) as ChildProcess;
+    } catch (err) {
+      this.globalChildBudget?.release();
+      throw err;
+    }
+    this.childBudgetHeld.add(child);
 
     this.stdoutBuffers.set(child, "");
+    this.stdoutDecoders.set(child, new StringDecoder("utf8"));
     this.pendingRequests.set(child, new Map());
     this.requestIds.set(child, 1);
-    this.pendingStdio.set(name, child);
+    this.pendingStdio.add(child);
+    const startGen = this.deactivationGen.get(name) ?? 0;
 
     // Without these listeners a bad command (ENOENT) or a dead pipe (EPIPE)
     // would be an unhandled 'error' event and take down the whole broker.
@@ -637,30 +695,38 @@ export class ProcessManager {
       this.logLine(`[${name}] ${data.toString().trim()}`);
     });
 
-    child.stdout?.on("data", (chunk) => {
-      const buf = (this.stdoutBuffers.get(child) ?? "") + chunk.toString();
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (!this.stdoutBuffers.has(child)) return;
+      const decoder = this.stdoutDecoders.get(child);
+      const decoded = typeof chunk === "string" ? chunk : (decoder ? decoder.write(chunk) : chunk.toString("utf8"));
+      const buf = (this.stdoutBuffers.get(child) ?? "") + decoded;
+      if (Buffer.byteLength(buf, "utf8") > MAX_STDIO_BUFFER_BYTES) {
+        this.disposeChild(child, new Error(`[${name}] stdout exceeded ${MAX_STDIO_BUFFER_BYTES} bytes`));
+        return;
+      }
       const lines = buf.split("\n");
       this.stdoutBuffers.set(child, lines.pop() ?? "");
 
       for (const line of lines) {
         if (!line.trim()) continue;
-        let msg: JsonObject;
+        let parsed: unknown;
         try {
-          msg = JSON.parse(line);
+          parsed = JSON.parse(line);
         } catch {
           continue; // non-JSON line
         }
-        this.handleChildMessage(name, child, msg);
+        if (!isPlainObject(parsed)) continue;
+        this.handleChildMessage(name, child, parsed);
       }
     });
 
     // Reject all pending requests if the child exits unexpectedly
     child.on("exit", (code) => {
       this.rejectPending(child, new Error(`[${name}] process exited with code ${code}`));
+      this.forgetChild(child);
       // Remove from active map if it died on its own
       if (this.active.get(name)?.process === child) {
         this.active.delete(name);
-        this.forgetChild(child);
         console.error(`${LOG_PREFIX} ${name} exited (code ${code})`);
         this.emitChanged();
       }
@@ -679,10 +745,14 @@ export class ProcessManager {
       this.disposeChild(child, err as Error);
       throw err;
     } finally {
-      this.pendingStdio.delete(name);
+      this.pendingStdio.delete(child);
     }
 
     this.assertNotDisposed();
+    if ((this.deactivationGen.get(name) ?? 0) !== startGen) {
+      this.disposeChild(child, new Error(`Server "${name}" was deactivated during activation`));
+      throw new Error(`Server "${name}" was deactivated`);
+    }
     // Another activation of this name may have finished while we were handshaking.
     const raced = this.active.get(name);
     if (raced) {
@@ -721,10 +791,29 @@ export class ProcessManager {
     if (typeof msg.method === "string") {
       const hasId = msg.id !== undefined && msg.id !== null;
       if (hasId) {
-        const reply = msg.method === "ping"
-          ? { jsonrpc: "2.0", id: msg.id, result: {} }
-          : { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Method not found: ${msg.method}` } };
-        this.writeLine(child, reply);
+        if (msg.method === "ping") {
+          this.writeLine(child, { jsonrpc: "2.0", id: msg.id, result: {} });
+        } else if (
+          this.onServerRequest &&
+          (msg.method === "roots/list" || msg.method === "sampling/createMessage" || msg.method === "elicitation/create")
+        ) {
+          const reqId = msg.id;
+          void this.onServerRequest(name, msg.method, msg.params).then(
+            (result) => this.writeLine(child, { jsonrpc: "2.0", id: reqId, result: result ?? {} }),
+            (err) =>
+              this.writeLine(child, {
+                jsonrpc: "2.0",
+                id: reqId,
+                error: { code: -32603, message: (err as Error).message },
+              })
+          );
+        } else {
+          this.writeLine(child, {
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32601, message: `Method not found: ${msg.method}` },
+          });
+        }
       } else if (msg.method === "notifications/tools/list_changed") {
         void this.refreshStdioTools(name, child);
       }
@@ -744,16 +833,30 @@ export class ProcessManager {
 
   private async refreshStdioTools(name: string, child: ChildProcess): Promise<void> {
     if (this.active.get(name)?.process !== child) return;
+    if (this.refreshingStdio.has(child)) {
+      this.refreshDirty.add(child);
+      return;
+    }
+    this.refreshingStdio.add(child);
     try {
-      const tools = await this.listToolsStdio(child, name, DEFAULT_REQUEST_TIMEOUT_MS * 3);
-      const current = this.active.get(name);
-      if (current && current.process === child) {
-        current.tools = tools;
-        this.reportTools(name, tools);
-        this.emitChanged();
-      }
+      do {
+        this.refreshDirty.delete(child);
+        if (this.active.get(name)?.process !== child) return;
+        const tools = await this.listToolsStdio(child, name, DEFAULT_REQUEST_TIMEOUT_MS * 3);
+        const current = this.active.get(name);
+        if (current && current.process === child) {
+          this.assertNoToolCollisions(name, tools, current.namespaced);
+          current.tools = tools;
+          this.enforceBudgets(name);
+          this.reportTools(name, tools);
+          this.emitChanged();
+        }
+      } while (this.refreshDirty.has(child));
     } catch (err) {
       console.error(`${LOG_PREFIX} ${name}: tools/list refresh failed: ${(err as Error).message}`);
+    } finally {
+      this.refreshingStdio.delete(child);
+      this.refreshDirty.delete(child);
     }
   }
 
@@ -774,19 +877,33 @@ export class ProcessManager {
 
   private forgetChild(child: ChildProcess): void {
     this.stdoutBuffers.delete(child);
+    this.stdoutDecoders.delete(child);
     this.pendingRequests.delete(child);
     this.requestIds.delete(child);
+    if (this.childBudgetHeld.delete(child)) {
+      this.globalChildBudget?.release();
+    }
   }
 
-  /** Reject outstanding requests, drop bookkeeping, and kill the process. */
+  /** Reject outstanding requests, drop bookkeeping, and kill the process (SIGTERM → SIGKILL). */
   private disposeChild(child: ChildProcess, reason: Error): void {
     this.rejectPending(child, reason);
     this.forgetChild(child);
     try {
-      child.kill();
+      child.kill("SIGTERM");
     } catch {
-      /* already gone */
+      return;
     }
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }
+    }, 3000);
+    timer.unref();
   }
 
   private namespacedFor(config: ServerConfig): boolean {
@@ -877,6 +994,7 @@ export class ProcessManager {
     runtime: RuntimeCredentials | undefined,
     sig: string
   ): Promise<MCPTool[]> {
+    const startGen = this.deactivationGen.get(name) ?? 0;
     const url = config.url!;
     const resolvedEnv = this.resolveEnv(config.env ?? {}, name);
     const headers: Record<string, string> = {
@@ -920,6 +1038,9 @@ export class ProcessManager {
     const namespaced = this.namespacedFor(config);
     this.assertNoToolCollisions(name, tools, namespaced);
     this.assertNotDisposed();
+    if ((this.deactivationGen.get(name) ?? 0) !== startGen) {
+      throw new Error(`Server "${name}" was deactivated`);
+    }
 
     const raced = this.activeHttp.get(name);
     if (raced) {
@@ -942,7 +1063,7 @@ export class ProcessManager {
       sig,
       activatedAt: new Date(),
       lastUsedAt: Date.now(),
-      nextId: 1,
+      nextId: 10,
       toolTimeoutMs: config.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
       namespaced,
     });
@@ -1004,14 +1125,21 @@ export class ProcessManager {
         console.error(`${LOG_PREFIX} warning: ${serverName} uses non-HTTPS URL ${target.origin}`);
       }
       const signal = AbortSignal.timeout(timeoutMs);
+      const headers: Record<string, string> = {};
+      if (init.headers) {
+        new Headers(init.headers).forEach((v, k) => {
+          headers[k] = v;
+        });
+      }
+      const body = typeof init.body === "string" || Buffer.isBuffer(init.body) ? init.body : undefined;
+      const reqInit = { method: init.method, headers, body, signal };
       try {
-        await assertSafeUrl(url);
-        return await safeFetch(url, { ...init, signal });
+        return await pinnedFetch(url, reqInit, { maxBytes: MAX_STDIO_BUFFER_BYTES });
       } catch (err) {
-        // Admin-configured MCP hosts may be on a private network — allow the configured URL only.
-        // Redirects are never followed (redirect: "manual"), so Location cannot pivot to metadata IPs.
-        if ((err as Error).name === "UnsafeUrlError" && /private\/link-local/i.test((err as Error).message)) {
-          return fetch(url, { ...init, redirect: "manual", signal });
+        // Admin-configured MCP hosts may be on a private network — allow private RFC1918/ULA only,
+        // never cloud metadata or loopback.
+        if (err instanceof UnsafeUrlError && err.reason === "private") {
+          return await pinnedFetch(url, reqInit, { allowPrivate: true, maxBytes: MAX_STDIO_BUFFER_BYTES });
         }
         throw err;
       }
@@ -1031,29 +1159,35 @@ export class ProcessManager {
   ): Promise<{ content: unknown[] }> {
     // Clients may pass the exposed `server__tool` name; upstream always wants the bare name.
     const upstream = bareToolName(serverName, toolName);
+    this.inFlightCalls.set(serverName, (this.inFlightCalls.get(serverName) ?? 0) + 1);
+    try {
+      const httpServer = this.activeHttp.get(serverName);
+      if (httpServer) {
+        this.touch(serverName);
+        return await this.callToolHttp(httpServer, upstream, args);
+      }
 
-    const httpServer = this.activeHttp.get(serverName);
-    if (httpServer) {
+      const server = this.active.get(serverName);
+      if (!server) throw new Error(`Server ${serverName} is not active`);
+
       this.touch(serverName);
-      return this.callToolHttp(httpServer, upstream, args);
+      const child = server.process;
+      const id = this.nextId(child);
+      return await (this.sendRequest(
+        child,
+        {
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: upstream, arguments: args },
+        },
+        server.toolTimeoutMs
+      ) as Promise<{ content: unknown[] }>);
+    } finally {
+      const next = (this.inFlightCalls.get(serverName) ?? 1) - 1;
+      if (next <= 0) this.inFlightCalls.delete(serverName);
+      else this.inFlightCalls.set(serverName, next);
     }
-
-    const server = this.active.get(serverName);
-    if (!server) throw new Error(`Server ${serverName} is not active`);
-
-    this.touch(serverName);
-    const child = server.process;
-    const id = this.nextId(child);
-    return this.sendRequest(
-      child,
-      {
-        jsonrpc: "2.0",
-        id,
-        method: "tools/call",
-        params: { name: upstream, arguments: args },
-      },
-      server.toolTimeoutMs
-    ) as Promise<{ content: unknown[] }>;
   }
 
   private async callToolHttp(
@@ -1079,26 +1213,48 @@ export class ProcessManager {
     let res = await send();
 
     // 401: force a fresh token (never replay the rejected one), retry once.
-    // A user-supplied static Authorization header is never replaced.
+    // Deduplicated per server name so concurrent 401s don't race rotating refresh tokens.
     if (res.status === 401 && server.config.oauth !== false && !server.staticAuth) {
-      console.error(`${LOG_PREFIX} ${server.name} returned 401 — refreshing OAuth token`);
-      server.oauth = await this.attachOAuth(
-        server.name,
-        server.url,
-        server.headers,
-        server.oauth ?? this.normalizeOAuthConfig(server.config.oauth),
-        true,
-        server.config
+      let pendingRefresh = this.httpRefresh.get(server.name);
+      if (!pendingRefresh) {
+        pendingRefresh = (async () => {
+          console.error(`${LOG_PREFIX} ${server.name} returned 401 — refreshing OAuth token`);
+          const nextHeaders = { ...server.headers };
+          const oauth = await this.attachOAuth(
+            server.name,
+            server.url,
+            nextHeaders,
+            server.oauth ?? this.normalizeOAuthConfig(server.config.oauth),
+            true,
+            server.config
+          );
+          const current = this.activeHttp.get(server.name);
+          if (current === server) {
+            server.headers = nextHeaders;
+            server.oauth = oauth;
+          }
+        })().finally(() => {
+          this.httpRefresh.delete(server.name);
+        });
+        this.httpRefresh.set(server.name, pendingRefresh);
+      }
+      await pendingRefresh;
+      const live = this.activeHttp.get(server.name);
+      if (!live) throw new Error(`Server "${server.name}" was deactivated`);
+      res = await this.httpFetch(
+        live.name,
+        live.url,
+        { method: "POST", headers: live.headers, body },
+        live.toolTimeoutMs
       );
-      res = await send();
     }
 
     // 404 with a session id means the session expired: re-initialize, retry once.
     if (res.status === 404 && server.headers["mcp-session-id"]) {
       console.error(`${LOG_PREFIX} ${server.name} session expired — re-initializing`);
       await this.reinitHttpSession(server);
-      // Session object may have been replaced; use the live entry for the retry.
-      const live = this.activeHttp.get(server.name) ?? server;
+      const live = this.activeHttp.get(server.name);
+      if (!live) throw new Error(`Server "${server.name}" was deactivated`);
       res = await this.httpFetch(
         live.name,
         live.url,
@@ -1129,6 +1285,7 @@ export class ProcessManager {
   }
 
   deactivate(name: string): boolean {
+    this.deactivationGen.set(name, (this.deactivationGen.get(name) ?? 0) + 1);
     const http = this.activeHttp.get(name);
     if (http) {
       this.activeHttp.delete(name);
@@ -1136,7 +1293,7 @@ export class ProcessManager {
       if (sessionId) {
         // Best-effort session termination (spec: DELETE with the session id).
         void Promise.resolve()
-          .then(() => fetch(http.url, { method: "DELETE", headers: { ...http.headers }, signal: AbortSignal.timeout(5000) }))
+          .then(() => fetch(http.url, { method: "DELETE", headers: { ...http.headers }, redirect: "manual", signal: AbortSignal.timeout(5000) }))
           .catch(() => undefined);
       }
       console.error(`${LOG_PREFIX} Deactivated server: ${name}`);
@@ -1208,7 +1365,13 @@ export class ProcessManager {
     fallback: Record<string, string> = {}
   ): string {
     return value.replace(/\$\{(\w+)\}/g, (_, varName: string) => {
-      const v = process.env[varName] ?? fallback[varName];
+      if (/^LAZYGATE_/i.test(varName)) {
+        console.error(
+          `${LOG_PREFIX} warning: ${serverName} references \${${varName}} which is blocked from expansion`
+        );
+        return "";
+      }
+      const v = process.env[varName] ?? (Object.hasOwn(fallback, varName) ? fallback[varName] : undefined);
       if (v === undefined) {
         console.error(
           `${LOG_PREFIX} warning: ${serverName} references \${${varName}} but it is not set in the environment`
@@ -1287,10 +1450,15 @@ export class ProcessManager {
     };
 
     const allTools: ToolsListResult["tools"] = [];
+    const seenCursors = new Set<string>();
     let cursor: string | undefined;
     let reqId = 2;
+    let pages = 0;
 
     do {
+      if (++pages > MAX_TOOL_PAGES) {
+        throw new Error(`Server "${serverName}" exceeded ${MAX_TOOL_PAGES} tools/list pages`);
+      }
       const id = reqId++;
       const listRes = await post(
         JSON.stringify({
@@ -1311,7 +1479,17 @@ export class ProcessManager {
       if (data.error) throw toRpcError(data.error);
 
       allTools.push(...(data.result?.tools ?? []));
-      cursor = data.result?.nextCursor;
+      if (allTools.length > MAX_PAGINATED_TOOLS) {
+        throw new Error(`Server "${serverName}" exceeded ${MAX_PAGINATED_TOOLS} tools`);
+      }
+      const nextCursor = data.result?.nextCursor;
+      if (nextCursor !== undefined) {
+        if (seenCursors.has(nextCursor)) {
+          throw new Error(`Server "${serverName}" returned duplicate tools/list cursor`);
+        }
+        seenCursors.add(nextCursor);
+      }
+      cursor = nextCursor;
     } while (cursor);
 
     return allTools.map((t) => ({ ...t, serverName }));
@@ -1353,9 +1531,14 @@ export class ProcessManager {
     };
 
     const allTools: ToolsListResult["tools"] = [];
+    const seenCursors = new Set<string>();
     let cursor: string | undefined;
+    let pages = 0;
 
     do {
+      if (++pages > MAX_TOOL_PAGES) {
+        throw new Error(`Server "${serverName}" exceeded ${MAX_TOOL_PAGES} tools/list pages`);
+      }
       const result = (await this.sendRequest(
         child,
         {
@@ -1368,7 +1551,17 @@ export class ProcessManager {
       )) as ToolsListResult;
 
       allTools.push(...(result.tools ?? []));
-      cursor = result.nextCursor;
+      if (allTools.length > MAX_PAGINATED_TOOLS) {
+        throw new Error(`Server "${serverName}" exceeded ${MAX_PAGINATED_TOOLS} tools`);
+      }
+      const nextCursor = result.nextCursor;
+      if (nextCursor !== undefined) {
+        if (seenCursors.has(nextCursor)) {
+          throw new Error(`Server "${serverName}" returned duplicate tools/list cursor`);
+        }
+        seenCursors.add(nextCursor);
+      }
+      cursor = nextCursor;
     } while (cursor);
 
     return allTools.map((t) => ({ ...t, serverName }));

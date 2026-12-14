@@ -152,6 +152,10 @@ export class DiscoveryRanker {
   /** Rank entries against a query; entries with no evidence are omitted. Sorted best first. */
   search(query: string, entries: DiscoveryEntry[], options: DiscoveryOptions = {}): DiscoveryHit[] {
     if (entries.length === 0) return [];
+    const activeNames = new Set(entries.map((e) => e.name));
+    for (const k of this.docs.keys()) {
+      if (!activeNames.has(k)) this.docs.delete(k);
+    }
     const docs = entries.map((entry) => this.docFor(entry));
     const stats = this.statsFor(entries, docs);
 
@@ -162,12 +166,13 @@ export class DiscoveryRanker {
     const queryWords = splitCompounds(query).toLowerCase().match(WORD_RE)?.map(stem) ?? [];
     const queryPhrase = ` ${queryWords.join(" ")} ` ;
     const queryWordSet = new Set(queryWords);
-    const queryPhrases = [queryPhrase];
+    const phraseSet = new Set([queryPhrase]);
     // A raw identifier ("createJiraIssue", "create_pull_request") is the same word sequence once split.
     for (const token of query.match(/[\p{L}\p{N}_-]+/gu) ?? []) {
       const words = splitCompounds(token).toLowerCase().match(WORD_RE)?.map(stem) ?? [];
-      if (words.length > 1) queryPhrases.push(` ${words.join(" ")} `);
+      if (words.length > 1) phraseSet.add(` ${words.join(" ")} `);
     }
+    const queryPhrases = [...phraseSet];
 
     const hits: DiscoveryHit[] = [];
     for (let i = 0; i < entries.length; i++) {

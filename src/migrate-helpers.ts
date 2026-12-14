@@ -19,12 +19,23 @@ function escapeRegexKey(k: string): string {
   return k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function assertEnvKey(k: string): string {
+  if (!ENV_KEY_RE.test(k)) {
+    throw new Error(`Invalid environment variable name: ${JSON.stringify(k)}`);
+  }
+  return k;
+}
+
 function escapeFish(v: string): string {
+  if (v.includes("\0")) throw new Error("Secret value contains NUL byte");
   return v.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$");
 }
 
 function escapeShell(v: string): string {
-  return v.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/"/g, '\\"').replace(/\$/g, "\\$");
+  if (v.includes("\0")) throw new Error("Secret value contains NUL byte");
+  return v.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/!/g, "\\!");
 }
 
 export function detectShellSecretFile(): ShellSecretFile {
@@ -33,7 +44,7 @@ export function detectShellSecretFile(): ShellSecretFile {
     const filePath = resolve(homedir(), ".config", "fish", "config.fish");
     return {
       path: filePath,
-      format: (k, v) => `set -gx ${k} "${escapeFish(v)}"`,
+      format: (k, v) => `set -gx ${assertEnvKey(k)} "${escapeFish(v)}"`,
       checkExisting: (content, k) => {
         const m = new RegExp(`^\\s*set\\s+((?:-[a-zA-Z-]+\\s+)*)${escapeRegexKey(k)}(\\s|$)`, "m").exec(content);
         if (!m) return false;
@@ -50,7 +61,7 @@ export function detectShellSecretFile(): ShellSecretFile {
   const filePath = resolve(homedir(), isBash ? ".bashrc" : ".zshenv");
   return {
     path: filePath,
-    format: (k, v) => `export ${k}="${escapeShell(v)}"`,
+    format: (k, v) => `export ${assertEnvKey(k)}="${escapeShell(v)}"`,
     checkExisting: (content, k) =>
       new RegExp(`^\\s*export\\s+${escapeRegexKey(k)}=`, "m").test(content),
     label: isBash ? "~/.bashrc" : "~/.zshenv",

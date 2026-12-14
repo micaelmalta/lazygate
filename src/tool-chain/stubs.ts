@@ -35,7 +35,7 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 /** Convert a JSON Schema node to a TypeScript type expression. Unknown shapes become `unknown`. */
 export function schemaToType(schema: unknown, depth = 0): string {
-  if (!isObject(schema)) return "unknown";
+  if (depth > MAX_DEPTH + 1 || !isObject(schema)) return "unknown";
 
   if (Array.isArray(schema.enum) && schema.enum.length > 0) {
     const lits = schema.enum.map((v) => JSON.stringify(v));
@@ -47,7 +47,7 @@ export function schemaToType(schema: unknown, depth = 0): string {
   for (const key of ["anyOf", "oneOf"] as const) {
     const branches = schema[key];
     if (Array.isArray(branches) && branches.length > 0) {
-      return [...new Set(branches.map((b) => schemaToType(b, depth)))].join(" | ");
+      return [...new Set(branches.map((b) => schemaToType(b, depth + 1)))].join(" | ");
     }
   }
 

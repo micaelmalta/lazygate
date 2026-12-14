@@ -10,11 +10,12 @@ import { ToolIndex, toolText, type IndexedTool } from "./tool-index.js";
 import { LOG_PREFIX } from "./version.js";
 import { parseResponseOptimizationConfig, type ResponseOptimizationConfig } from "./response-optimizer.js";
 
-function fileMtimeMs(path: string): number {
+function fileStamp(path: string): string {
   try {
-    return statSync(path).mtimeMs;
+    const st = statSync(path);
+    return st ? `${st.ino ?? 0}:${st.size ?? 0}:${st.mtimeMs}:${st.ctimeMs ?? 0}` : "";
   } catch {
-    return 0;
+    return "";
   }
 }
 
@@ -210,7 +211,8 @@ export class ToolRouter {
   private servers: Record<string, ServerConfig>;
   private readonly configPath?: string;
   /** Last successfully applied (or failed-with-keep) mtime; skip re-read when unchanged. */
-  private configMtime = -1;
+  private configStamp = "";
+  private lastReloadErrorAt = 0;
 
   private readonly toolIndex?: ToolIndex;
   private readonly ranker = new DiscoveryRanker();
@@ -227,7 +229,7 @@ export class ToolRouter {
     this.configPath = configPath;
     this.toolIndex = toolIndex;
     this.responseOptimization = responseOptimization ?? parseResponseOptimizationConfig({}).config;
-    if (configPath) this.configMtime = fileMtimeMs(configPath);
+    if (configPath) this.configStamp = fileStamp(configPath);
   }
 
   /** Current response optimization policy, refreshed together with server definitions. */
@@ -244,8 +246,9 @@ export class ToolRouter {
    */
   reloadServersFromDisk(): boolean {
     if (!this.configPath) return false;
-    const mtime = fileMtimeMs(this.configPath);
-    if (mtime === this.configMtime) return false;
+    const stamp = fileStamp(this.configPath);
+    if (stamp === this.configStamp) return false;
+    if (this.lastReloadErrorAt && Date.now() - this.lastReloadErrorAt < 1000) return false;
     try {
       const raw = JSON.parse(readFileSync(this.configPath, "utf-8"));
       const { entries, errors } = parseServersConfig(raw, this.configPath);
@@ -254,11 +257,11 @@ export class ToolRouter {
       reportConfigErrors(optimization.errors);
       this.servers = entries;
       if (optimization.errors.length === 0) this.responseOptimization = optimization.config;
-      this.configMtime = mtime;
+      this.configStamp = stamp;
+      this.lastReloadErrorAt = 0;
       return true;
     } catch (err) {
-      // Remember mtime so a persistently broken file isn't re-parsed every call.
-      this.configMtime = mtime;
+      this.lastReloadErrorAt = Date.now();
       console.error(
         `${LOG_PREFIX} Could not reload ${this.configPath}: ${(err as Error).message} — keeping previous config`
       );
@@ -403,7 +406,7 @@ export class ToolRouter {
   }
 
   getConfig(name: string): ServerConfig | undefined {
-    return this.servers[name];
+    return Object.hasOwn(this.servers, name) ? this.servers[name] : undefined;
   }
 
   listAll(): string[] {

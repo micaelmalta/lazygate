@@ -172,11 +172,13 @@ from remote gateway users (admins still see it labelled).
 
 ```
 lazygate serve [--host 127.0.0.1] [--port 8787] [--config servers.json] [--skills skills.json]
-               [--idle-timeout-min 30] [--max-sessions 100]
+               [--idle-timeout-min 30] [--server-idle-ttl-min 20]
+               [--max-active-servers 8] [--max-active-tools 64]
+               [--max-sessions 100] [--max-sessions-per-user 10]
                [--namespace-tools] [--tokenizer chars_per_4|o200k_base|cl100k_base]
                [--llm-config llm.json]
                [--allow-remote --allowed-host gw.example.com:443]
-               [--public-url https://gw.example.com]
+               [--trust-proxy 10.0.0.1] [--public-url https://gw.example.com]
 ```
 
 `--namespace-tools` exposes every activated tool as `server__tool` (unless a server sets
@@ -297,8 +299,8 @@ Never publish `0.0.0.0:8787` directly. Set `LAZYGATE_VAULT_KEY` from a secret ma
   paths in stdio `args` resolve against the scratch directory, so use absolute paths. When it is
   set, each session's children get a private scratch working directory (`mkdtemp`, never the config
   dir, deleted when the session ends) and the gateway tightens permissions on `~/.config/lazygate`
-  (directories `0700`; `token.key`, `secrets.json`, `vault.json`, `tokens.json`, `tokens/`,
-  `clients/` `0600`) at startup. **This is not isolation.** A child can still read any file the
+  at startup (directories `0700`; `vault.key`, `secrets.json`, `vault.json`, `tokens.json`, `profiles.json`,
+  `audit.log`, `tokens/`, `clients/` `0600`). **This is not isolation.** A child can still read any file the
   gateway user can, including other tenants' OAuth tokens and `secrets.json`, by absolute path.
   Multi-tenant deployments should keep stdio off (use HTTP servers) or run each tenant's stdio
   servers in separate containers/VMs.

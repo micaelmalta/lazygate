@@ -624,7 +624,7 @@ lazygate migrate --from claude --servers   # or --skills / --plugins
 - **Plugins** — registers plugin skills from `~/.claude/plugins/cache/`, installs `session-sync.mjs` and a
   `SessionStart` hook that keeps registrations fresh after plugin updates, and disables plugins whose
   MCP server was migrated (recorded for `revert`).
-- **Secrets** — values matching `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD` (and secret-looking
+- **Secrets** — values matching `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD`, `_PASS`, `_CREDENTIAL`, `_DSN`, `_URI`, `_CERT`, or `_PRIVATE` (and secret-looking
   `Authorization` / API-key headers) are moved to your shell config and replaced with `${VAR}`
   references: `~/.config/fish/config.fish` for fish, `~/.bashrc` for bash, `~/.zshenv` otherwise.
   Existing variables are not duplicated and values are escaped.

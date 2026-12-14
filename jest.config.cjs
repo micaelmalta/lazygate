@@ -2,7 +2,7 @@
 module.exports = {
   preset: 'ts-jest/presets/default-esm',
   testEnvironment: 'node',
-  testPathIgnorePatterns: ["/node_modules/", "/dist/", "/fixtures/"],
+  testPathIgnorePatterns: ["/node_modules/", "/dist/", "/fixtures/", "/\\.worktrees/"],
   extensionsToTreatAsEsm: ['.ts'],
   moduleNameMapper: {
     '^(\\.{1,2}/.*)\\.js$': '$1',

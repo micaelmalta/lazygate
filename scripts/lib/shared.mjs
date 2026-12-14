@@ -15,7 +15,13 @@ import {
   statSync,
   realpathSync,
   unlinkSync,
+  chmodSync,
+  openSync,
+  writeSync,
+  closeSync,
+  constants as fsConstants,
 } from "fs";
+import { randomBytes } from "crypto";
 import { dirname, resolve } from "path";
 import { homedir } from "os";
 
@@ -77,6 +83,7 @@ export function backupFile(path) {
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
   const dest = `${path}.bak-${ts}`;
   copyFileSync(path, dest);
+  try { chmodSync(dest, 0o600); } catch { /* best effort */ }
   backedUp.add(path);
   return dest;
 }
@@ -89,9 +96,19 @@ export function writeFileAtomic(path, data, { defaultMode = 0o600 } = {}) {
   // since migrated shell rc files can hold API keys.
   let mode = defaultMode;
   try { mode = statSync(target).mode & 0o777; } catch { /* new file */ }
-  const tmp = `${target}.${process.pid}.tmp`;
-  writeFileSync(tmp, data, mode !== undefined ? { mode } : undefined);
-  renameSync(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  const fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, mode);
+  try {
+    writeSync(fd, data, 0, "utf-8");
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    renameSync(tmp, target);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* best effort */ }
+    throw err;
+  }
 }
 
 export function readJsonFile(path, fallback = undefined) {
@@ -250,9 +267,10 @@ export function mergeInstructions(skillPath) {
   if (!existsSync(instructionsPath) || !existsSync(skillPath)) return false;
 
   const stub = readFileSync(skillPath, "utf-8");
-  const body = readFileSync(instructionsPath, "utf-8");
   const idx = findStubMarker(stub);
-  const head = (idx === -1 ? stub : stub.slice(0, idx)).replace(/\s+$/, "");
+  if (idx === -1) return false;
+  const body = readFileSync(instructionsPath, "utf-8");
+  const head = stub.slice(0, idx).replace(/\s+$/, "");
   writeFileAtomic(skillPath, head + "\n\n" + body);
   unlinkSync(instructionsPath);
   return true;

@@ -17,6 +17,7 @@ import {
   rmSync,
 } from "fs";
 import { dirname, isAbsolute, join, relative, resolve } from "path";
+import { randomBytes } from "crypto";
 import { parseServersConfig, parseSkillsConfig } from "../config.js";
 import { effectiveAuthScope, sharedScopeMultiGroup, type ServerConfig } from "../router.js";
 import type { Registry } from "../registry.js";
@@ -52,9 +53,9 @@ export function isCommandAllowed(command: string, env: NodeJS.ProcessEnv = proce
  */
 const CODE_LOADING_ENV = /^(NODE_OPTIONS|NODE_PATH|NODE_EXTRA_CA_CERTS|LD_.*|DYLD_.*|PYTHON.*|PERL5.*|RUBYOPT|RUBYLIB|BASH_ENV|ENV|PATH|IFS|PS4|PROMPT_COMMAND|GIT_SSH.*|GIT_EXEC_PATH|NPM_CONFIG_.*|NPM_TOKEN|CLASSPATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|GCONV_PATH|PYTHONSTARTUP)$/i;
 
-/** Reject UI env edits that load code. Applies whenever a stdio allowlist is configured. */
+/** Reject UI env edits that load code. Always enforced regardless of stdio allowlist. */
 function assertUiEnvSafe(env: Record<string, string> | undefined): void {
-  if (!env || !allowedCommands()) return;
+  if (!env) return;
   const bad = Object.keys(env).filter((k) => CODE_LOADING_ENV.test(k));
   if (bad.length) {
     throw new HttpError(403, `Env var(s) ${bad.join(", ")} can load code into a child process and cannot be set from the UI`);
@@ -95,10 +96,18 @@ export interface UiContext {
   oauthConnected(userId: string, name: string, cfg: ServerConfig): boolean;
   clearOAuth(userId: string, name: string, cfg: ServerConfig, admin: boolean): boolean;
   sessions(): SessionInfo[];
-  /** Notify MCP clients that skill prompts/resources changed (installs or catalog edits). */
-  notifyPromptCatalogChanged?: () => void;
-  /** Passed through to admin tool-index warm (stdio allowlist). */
+  /** Notify MCP clients that skill prompts/resources changed (scoped to `userId` on personal installs). */
+  notifyPromptCatalogChanged?: (userId?: string) => void;
+  /** Passed through to admin tool-index warm (stdio allowlist & isolation). */
   stdioCommandAllowlist?: readonly string[];
+  allowStdio?: boolean;
+  stdioWrapper?: readonly string[];
+  /** Called when a PAT is revoked so active sessions for that token can be closed. */
+  onTokenRevoked?: (tokenId: string) => void;
+  /** Admin action: terminate a live MCP session by ID. */
+  closeSession?: (sessionId: string) => boolean;
+  /** Trusted reverse-proxy IPs for X-Forwarded-For extraction. */
+  trustedProxies?: ReadonlySet<string>;
   /** Shared failed-auth limiter (per client IP). */
   authLimiter?: AuthFailureLimiter;
 }
@@ -162,6 +171,8 @@ export function isUiPath(path: string): boolean {
   return path === "/ui" || path.startsWith("/ui/");
 }
 
+let rebuildInFlight: Promise<unknown> | undefined;
+
 export async function handleUi(
   ctx: UiContext,
   req: IncomingMessage,
@@ -189,10 +200,12 @@ export async function handleUi(
 
   if (!path.startsWith("/ui/api/")) return sendJson(res, 404, { error: "not found" }, headers);
 
-  const ip = clientKey(req);
+  const ip = clientKey(req, ctx.trustedProxies);
   const wait = ctx.authLimiter?.retryAfterSec(ip) ?? 0;
   if (wait > 0) {
-    ctx.audit.recordSecurity({ action: "auth.rate_limited", surface: "ui", ip, ok: false });
+    if (ctx.authLimiter?.shouldAuditRateLimit(ip)) {
+      ctx.audit.recordSecurity({ action: "auth.rate_limited", surface: "ui", ip, ok: false });
+    }
     return sendJson(res, 429, { error: "too many failed attempts" }, { ...headers, "Retry-After": String(wait) });
   }
   const user = ctx.tokens.verify(bearerToken(req.headers.authorization));
@@ -211,7 +224,13 @@ export async function handleUi(
         throw new HttpError(400, (e as Error).message);
       }
     }
-    const result = await route(ctx, user, req.method ?? "GET", path.slice("/ui/api/".length).split("/").map(decodeURIComponent), query, body);
+    let seg: string[];
+    try {
+      seg = path.slice("/ui/api/".length).split("/").map(decodeURIComponent);
+    } catch {
+      throw new HttpError(400, "Malformed request path");
+    }
+    const result = await route(ctx, user, req.method ?? "GET", seg, query, body);
     if (result === undefined) {
       res.writeHead(204, headers).end();
       return;
@@ -309,21 +328,36 @@ async function route(
 
   // Pre-warm shared ToolIndex for shared-scope servers only (never user-cred tool lists).
   if (area === "tool-index" && a === "rebuild" && method === "POST" && seg.length === 2) {
-    const warm = await warmSharedToolIndex({
+    if (rebuildInFlight) throw new HttpError(409, "Tool index rebuild already in progress");
+    const run = warmSharedToolIndex({
       registry,
       secrets: ctx.secrets,
       stdioCommandAllowlist: ctx.stdioCommandAllowlist,
+      allowStdio: ctx.allowStdio,
+      stdioWrapper: ctx.stdioWrapper,
     });
-    ctx.audit.recordAdmin({
-      user: user.id,
-      action: "tool-index.rebuild",
-      after: {
-        indexed: warm.indexed.length,
-        skipped: warm.skipped.length,
-        failed: warm.failed.length,
-      },
-    });
-    return warm;
+    rebuildInFlight = run;
+    try {
+      const warm = await run;
+      ctx.audit.recordAdmin({
+        user: user.id,
+        action: "tool-index.rebuild",
+        after: {
+          indexed: warm.indexed.length,
+          skipped: warm.skipped.length,
+          failed: warm.failed.length,
+        },
+      });
+      return warm;
+    } finally {
+      rebuildInFlight = undefined;
+    }
+  }
+
+  if (area === "sessions" && method === "DELETE" && seg.length === 2 && a) {
+    if (!ctx.closeSession?.(a)) throw new HttpError(404, "No such session");
+    ctx.audit.recordAdmin({ user: user.id, action: "session.terminate", target: a.slice(0, 8) });
+    return { ok: true };
   }
 
   if (area === "tokens") {
@@ -356,6 +390,7 @@ async function route(
       if (a === user.tokenId) throw new HttpError(409, "You can't revoke the token you're signed in with");
       const prior = ctx.tokens.list().find((t) => t.id === a);
       if (!ctx.tokens.revoke(a)) throw new HttpError(404, "No such token");
+      ctx.onTokenRevoked?.(a);
       ctx.audit.recordAdmin({
         user: user.id,
         action: "token.revoke",
@@ -487,6 +522,7 @@ function describeServer(name: string, c: ServerConfig, secretPaths?: Set<string>
     keywords: c.keywords ?? [],
     transport: c.url ? "http" : "stdio",
     target: c.url ?? [c.command, ...(c.args ?? [])].join(" "),
+    ...(c.url ? {} : { command: c.command ?? "", args: c.args ?? [] }),
     oauth: Boolean(c.oauth),
     autoActivate: Boolean(c.autoActivate),
     disabled: Boolean(c.disabled),
@@ -618,13 +654,13 @@ function installSkill(ctx: UiContext, user: UserIdentity, name: string): unknown
   const cfg = ctx.registry.skillRouter.getConfig(name);
   if (!cfg || cfg.disabled || !canAccess(cfg, user)) throw new HttpError(404, "No such skill");
   ctx.profiles.installSkill(user.id, name);
-  ctx.notifyPromptCatalogChanged?.();
+  ctx.notifyPromptCatalogChanged?.(user.id);
   return { installed: true, name };
 }
 
 function uninstallSkill(ctx: UiContext, user: UserIdentity, name: string): unknown {
   ctx.profiles.uninstallSkill(user.id, name);
-  ctx.notifyPromptCatalogChanged?.();
+  ctx.notifyPromptCatalogChanged?.(user.id);
   return undefined;
 }
 
@@ -649,8 +685,12 @@ function readServersFile(path: string): ServersFile {
 function writeServersFile(path: string, file: ServersFile): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const mode = existsSync(path) ? statSync(path).mode & 0o777 : 0o600;
-  if (existsSync(path)) writeFileSync(`${path}.bak-ui`, readFileSync(path));
-  const tmp = `${path}.${process.pid}.tmp`;
+  if (existsSync(path)) {
+    const bak = `${path}.bak-ui`;
+    writeFileSync(bak, readFileSync(path), { mode: 0o600 });
+    chmodSync(bak, 0o600);
+  }
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   writeFileSync(tmp, JSON.stringify(file, null, 2) + "\n", { mode });
   chmodSync(tmp, mode);
   renameSync(tmp, path);
@@ -669,8 +709,12 @@ function readSkillsFile(path: string): { skills: Record<string, Record<string, u
 function writeSkillsFile(path: string, file: { skills: Record<string, Record<string, unknown>> }): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const mode = existsSync(path) ? statSync(path).mode & 0o777 : 0o600;
-  if (existsSync(path)) writeFileSync(`${path}.bak-ui`, readFileSync(path));
-  const tmp = `${path}.${process.pid}.tmp`;
+  if (existsSync(path)) {
+    const bak = `${path}.bak-ui`;
+    writeFileSync(bak, readFileSync(path), { mode: 0o600 });
+    chmodSync(bak, 0o600);
+  }
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   writeFileSync(tmp, JSON.stringify(file, null, 2) + "\n", { mode });
   chmodSync(tmp, mode);
   renameSync(tmp, path);
@@ -703,7 +747,7 @@ function managedSkillOwnDir(ctx: UiContext, skillPath: string): string | undefin
 
 function writeManagedSkillFiles(skillDir: string, name: string, description: string, body: string): string {
   mkdirSync(skillDir, { recursive: true, mode: 0o700 });
-  const desc = description.replace(/\r?\n/g, " ").replace(/"/g, '\\"');
+  const desc = description.replace(/\r?\n/g, " ").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   const skillMd =
     `---\nname: ${name}\ndescription: "${desc}"\n---\n\n` +
     `<!-- lazygate: full instructions in INSTRUCTIONS.md -->\n`;
@@ -767,6 +811,7 @@ function createServer(ctx: UiContext, user: UserIdentity, body: Record<string, u
     const auth: Record<string, unknown> = { scope };
     if (scope === "user" && a.fallback === true) auth.fallback = "server";
     const env = stringMap(a.env, "auth.env");
+    assertUiEnvSafe(env);
     const headers = stringMap(a.headers, "auth.headers");
     if (env) auth.env = env;
     if (headers) auth.headers = headers;
@@ -865,7 +910,7 @@ function patchServer(ctx: UiContext, user: UserIdentity, name: string, patch: Re
   if ("inheritEnv" in patch) {
     // Changing what the child inherits from the gateway's environment is a host-level decision.
     const next = patch.inheritEnv === null || patch.inheritEnv === undefined ? undefined : patch.inheritEnv;
-    if (JSON.stringify(next ?? null) !== JSON.stringify(entry.inheritEnv ?? null) && allowedCommands()) {
+    if (JSON.stringify(next ?? null) !== JSON.stringify(entry.inheritEnv ?? null)) {
       throw new HttpError(403, "inheritEnv can only be changed on the host (edit servers.json), not from the UI");
     }
     if (next === undefined) delete entry.inheritEnv;
@@ -893,6 +938,7 @@ function patchServer(ctx: UiContext, user: UserIdentity, name: string, patch: Re
       const auth: Record<string, unknown> = { scope };
       if (scope === "user" && a.fallback === true) auth.fallback = "server";
       const env = stringMap(a.env, "auth.env");
+      assertUiEnvSafe(env);
       const headers = stringMap(a.headers, "auth.headers");
       if (env) auth.env = env;
       if (headers) auth.headers = headers;
@@ -978,13 +1024,7 @@ function renameServerKey(ctx: UiContext, from: string, nextRaw: unknown): string
   if (file.servers[to]) throw new HttpError(409, `Server "${to}" already exists`);
 
   const entry = file.servers[from]!;
-  rewriteServerNameInTemplates(entry, from, to);
-  delete file.servers[from];
-  file.servers[to] = entry;
-  writeServersFile(path, file);
-  ctx.registry.router.reloadServersFromDisk();
-
-  ctx.profiles.renameServerEverywhere(from, to);
+  // Pre-check vault/secrets collisions before mutating servers.json or profiles.
   try {
     ctx.vault?.renameServer(from, to);
   } catch (e) {
@@ -995,6 +1035,13 @@ function renameServerKey(ctx: UiContext, from: string, nextRaw: unknown): string
   } catch (e) {
     throw new HttpError(409, (e as Error).message);
   }
+  rewriteServerNameInTemplates(entry, from, to);
+  delete file.servers[from];
+  file.servers[to] = entry;
+  writeServersFile(path, file);
+  ctx.registry.router.reloadServersFromDisk();
+
+  ctx.profiles.renameServerEverywhere(from, to);
   renameStoredServer(from, to);
   ctx.registry.toolIndex.rename(from, to);
   return to;
@@ -1005,6 +1052,9 @@ function sanitizeServerEntry(entry: Record<string, unknown>): Record<string, unk
   const out: Record<string, unknown> = { ...entry };
   if (out.env && typeof out.env === "object") {
     out.env = Object.fromEntries(Object.keys(out.env as object).map((k) => [k, "[redacted]"]));
+  }
+  if (out.headers && typeof out.headers === "object") {
+    out.headers = Object.fromEntries(Object.keys(out.headers as object).map((k) => [k, "[redacted]"]));
   }
   return out;
 }
@@ -1071,13 +1121,15 @@ function createSkill(ctx: UiContext, user: UserIdentity, body: Record<string, un
   if (file.skills[name]) throw new HttpError(409, `Skill "${name}" already exists`);
 
   const skillDir = join(managedSkillsRoot(ctx), name);
-  const skillPath = writeManagedSkillFiles(skillDir, name, description, skillBody);
-  const entry: Record<string, unknown> = { description, keywords, path: skillPath };
+  const expectedSkillPath = join(skillDir, "SKILL.md");
+  const entry: Record<string, unknown> = { description, keywords, path: expectedSkillPath };
   if (groups.length) entry.groups = groups;
   const prompt = parseSkillPromptField(body);
   if (prompt) entry.prompt = prompt;
   const checked = parseSkillsConfig({ skills: { [name]: entry } }, skillsPath);
   if (checked.errors.length) throw new HttpError(400, checked.errors.join("; "));
+  const skillPath = writeManagedSkillFiles(skillDir, name, description, skillBody);
+  entry.path = skillPath;
 
   file.skills[name] = entry;
   writeSkillsFile(skillsPath, file);

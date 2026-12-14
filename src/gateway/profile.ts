@@ -2,7 +2,7 @@
 // Per-user install lists for the gateway marketplace (opt-in from the shared catalog).
 
 import { resolve } from "path";
-import { fileMtimeMs, readPrivateJson, writePrivateJson } from "./private-file.js";
+import { fileStamp, readPrivateJson, writePrivateJson } from "./private-file.js";
 
 export interface UserProfile {
   servers: string[];
@@ -32,7 +32,7 @@ function empty(): UserProfile {
 export class UserProfileStore {
   private readonly path: string;
   private data: StoreFile;
-  private mtime = -1;
+  private stamp = "";
 
   constructor(gatewayDir: string) {
     this.path = resolve(gatewayDir, "profiles.json");
@@ -42,8 +42,8 @@ export class UserProfileStore {
 
   /** Re-read when the file changed (another process / admin wrote profiles.json). */
   private load(): StoreFile {
-    const m = fileMtimeMs(this.path);
-    if (m !== this.mtime) {
+    const s = fileStamp(this.path);
+    if (s !== this.stamp) {
       this.data = readPrivateJson<StoreFile>(this.path, {}, "profiles");
       for (const [user, p] of Object.entries(this.data)) {
         this.data[user] = {
@@ -51,33 +51,36 @@ export class UserProfileStore {
           skills: normalizeList(p?.skills),
         };
       }
-      this.mtime = m;
+      this.stamp = s;
     }
     return this.data;
   }
 
   private save(): void {
     writePrivateJson(this.path, this.data);
-    this.mtime = fileMtimeMs(this.path);
+    this.stamp = fileStamp(this.path);
   }
 
   private ensure(userId: string): UserProfile {
     const data = this.load();
-    if (!data[userId]) data[userId] = empty();
-    return data[userId];
+    if (!Object.hasOwn(data, userId)) data[userId] = empty();
+    return data[userId]!;
   }
 
   get(userId: string): UserProfile {
-    const p = this.load()[userId];
+    const data = this.load();
+    const p = Object.hasOwn(data, userId) ? data[userId] : undefined;
     return p ? { servers: [...p.servers], skills: [...p.skills] } : empty();
   }
 
   isServerInstalled(userId: string, name: string): boolean {
-    return (this.load()[userId]?.servers ?? []).includes(name);
+    const data = this.load();
+    return ((Object.hasOwn(data, userId) ? data[userId]?.servers : undefined) ?? []).includes(name);
   }
 
   isSkillInstalled(userId: string, name: string): boolean {
-    return (this.load()[userId]?.skills ?? []).includes(name);
+    const data = this.load();
+    return ((Object.hasOwn(data, userId) ? data[userId]?.skills : undefined) ?? []).includes(name);
   }
 
   installServer(userId: string, name: string): boolean {

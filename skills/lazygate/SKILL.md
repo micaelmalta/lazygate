@@ -9,7 +9,7 @@ description: >-
 
 # Lazygate
 
-lazygate is an MCP proxy. Cursor/Claude see **12 meta-tools** (10 in stdio; gateway also lists `connect_server` / `disconnect_server`). Real servers and skills load on demand. Activated tools stay off `tools/list` by default — use `describe_tool` / `call_tool`, or `run_chain` for chains.
+lazygate is an MCP proxy. Cursor/Claude see **13 meta-tools** (11 in stdio; gateway also lists `connect_server` / `disconnect_server`). Real servers and skills load on demand. Activated tools stay off `tools/list` by default — use `describe_tool` / `call_tool`, or `run_chain` for chains.
 
 Clients that ignore `notifications/tools/list_changed` will not see newly exposed schemas in `tools/list`; use `call_tool` / `describe_tool` instead. Changing `tools/list` also invalidates prompt cache for everything after the tools block — keep `expose: "none"` and prefer `call_tool`.
 
@@ -22,6 +22,7 @@ Clients that ignore `notifications/tools/list_changed` will not see newly expose
 | `describe_tool` | One tool schema on demand (`server`, `tool`). Omit `tool` for TypeScript stubs of a server's tool-chain tools |
 | `run_chain` | Run a JavaScript body (`code`) that calls tool-chain tools as `servers.<name>.<tool>(args)`. Use `await` and `return`; no imports, fetch or fs. Only logs and the return value come back |
 | `call_tool` | Invoke without exposing schemas (`server`, `tool`, `args`). Use for single or side-effecting calls |
+| `get_result` | Page or project fields from a large result handle (`handle`, `fields` or `offset`) |
 | `deactivate_server` | Stop a server |
 | `list_active_servers` | What is running in this session |
 | `discover_skill` | Rank installed skills (`query`). No dedicated list — a non-matching query returns available skills |

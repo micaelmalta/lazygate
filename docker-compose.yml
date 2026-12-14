@@ -6,7 +6,16 @@
 services:
   lazygate:
     build: .
+    init: true
     restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 512m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # The container must listen on 0.0.0.0 for the published port to work; --allow-remote
     # acknowledges that. Exposure stays loopback-only through the port mapping below.
     # For remote users put a TLS proxy in front and add:

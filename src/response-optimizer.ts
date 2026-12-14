@@ -394,9 +394,19 @@ function projected(value: unknown, pathGroups: Map<string, string[][]>): unknown
       for (const [indexText, tails] of numeric) {
         const index = Number(indexText);
         if (index >= value.length) continue;
-        const selected = tails.some((tail) => tail.length === 0)
-          ? value[index]
-          : projected(value[index], new Map(tails.map((tail) => [tail[0]!, [tail.slice(1)]])));
+        let selected: unknown | Missing;
+        if (tails.some((tail) => tail.length === 0)) {
+          selected = value[index];
+        } else {
+          const childGroups = new Map<string, string[][]>();
+          for (const tail of tails) {
+            const head = tail[0]!;
+            const list = childGroups.get(head) ?? [];
+            list.push(tail.slice(1));
+            childGroups.set(head, list);
+          }
+          selected = projected(value[index], childGroups);
+        }
         if (selected !== MISSING) out[index] = selected;
       }
       return out;
@@ -546,9 +556,20 @@ function applyJsonMode(value: unknown, policy: OptimizationPolicy): ValueOutcome
     case "jsonpath": {
       const query = policy.jsonPath ?? "";
       if (!query.startsWith("$") || query.length > 512) throw new Error("JSONPath must be a bounded expression starting with '$'");
+      if ((query.match(/\.\./g) ?? []).length > 2) throw new Error("JSONPath may contain at most 2 recursive descent ('..') operators");
       assertSafeJsonPath(query);
-      const values = JSONPath({ path: query, json: value, wrap: true, eval: "safe", resultType: "value" }) as unknown[];
-      if (values.length > 10_000) throw new Error("JSONPath result exceeded 10000 matches");
+      const values: unknown[] = [];
+      JSONPath({
+        path: query,
+        json: value,
+        wrap: true,
+        eval: "safe",
+        resultType: "value",
+        callback: (match: unknown) => {
+          values.push(match);
+          if (values.length > 10_000) throw new Error("JSONPath result exceeded 10000 matches");
+        },
+      });
       return { value: values, changed: true, complete: false };
     }
     case "schema":
@@ -612,7 +633,7 @@ function sanitizeHtml(node: HtmlNode, reader: boolean): void {
       child.attrs = child.attrs.filter((item) => {
         const name = item.name.toLowerCase();
         if (name.startsWith("on") || name === "style" || name === "srcset") return false;
-        if ((name === "href" || name === "src") && /^(?:javascript|vbscript|data|file):/i.test(item.value.trim())) return false;
+        if ((name === "href" || name === "src") && /^(?:javascript|vbscript|data|file):/i.test(item.value.replace(/[\u0000-\u001f\s]/g, ""))) return false;
         return true;
       });
       if (child.attrs.some((item) => item.name.toLowerCase() === "hidden" || (item.name.toLowerCase() === "aria-hidden" && item.value.toLowerCase() === "true"))) return false;
@@ -627,7 +648,11 @@ function visitHtml(node: HtmlNode, callback: (node: HtmlNode) => void): void {
   while (stack.length) {
     const current = stack.pop()!;
     callback(current);
-    if (current.childNodes) stack.push(...current.childNodes);
+    if (current.childNodes) {
+      for (let i = 0; i < current.childNodes.length; i++) {
+        stack.push(current.childNodes[i]!);
+      }
+    }
   }
 }
 

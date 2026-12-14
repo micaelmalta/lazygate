@@ -32,20 +32,20 @@ in what the current task needs.
 ## What you get
 
 - **A lighter agent.** Until a server or skill is needed, the agent carries a dozen small
-  meta-tools and one line per skill. On a 40-skill catalog, idle input dropped from 81,865 to
-  21,244 tokens per request, about **74% fewer**.
+meta-tools and one line per skill. On a 40-skill catalog, idle input dropped from 81,865 to
+21,244 tokens per request, about **74% fewer**.
 - **A skill library that scales.** Install as many skills as you like; each one costs a line until
-  it's used.
+it's used.
 - **Cheaper, faster multi-step work.** For "find, filter, then fetch" tasks, the agent can run the
-  whole chain in one step and get back only the answer. The intermediate results never enter the
-  conversation (see [the task benchmark](#on-a-real-task)).
+whole chain in one step and get back only the answer. The intermediate results never enter the
+conversation (see [the task benchmark](#on-a-real-task)).
 - **An optional Codex model gateway.** Route Responses API requests through configured providers;
-  LazyGate keeps provider keys server-side and applies complete tool-output optimizations before
-  those results enter the model request. See the [gateway guide](docs/gateway.md#openai-responses-api-and-codex).
+LazyGate keeps provider keys server-side and applies complete tool-output optimizations before
+those results enter the model request. See the [gateway guide](docs/gateway.md#openai-responses-api-and-codex).
 - **Move in with one command.** lazygate imports your existing servers and skills from Claude Code,
-  Cursor or OpenCode, backs up every file it touches, and reverts cleanly.
+Cursor or OpenCode, backs up every file it touches, and reverts cleanly.
 - **Secrets out of config files.** Tokens move out of client JSON into your shell environment or an
-  encrypted per-user vault.
+encrypted per-user vault.
 - **Remote servers too,** including ones that sign in with OAuth.
 
 ### On a real task
@@ -135,9 +135,9 @@ lazygate serve
 ```
 
 - **One catalog.** Admins curate the shared list of servers and skills; developers **Install** the
-  ones they want from the web UI.
+ones they want from the web UI.
 - **Personal credentials.** Each user **Connects** their own accounts. Keys are stored encrypted per
-  user and never shared across sessions.
+user and never shared across sessions.
 - **Isolated sessions.** Every user gets their own session and personal access token.
 - **An audit trail.** Every tool call is logged, with credentials redacted.
 

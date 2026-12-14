@@ -61,7 +61,11 @@ export function resolvePromptArgs(
   declared: SkillPromptArgument[] | undefined,
   provided: Record<string, string> | undefined
 ): Record<string, string> {
-  const out: Record<string, string> = { ...(provided ?? {}) };
+  const out = Object.create(null) as Record<string, string>;
+  for (const [k, v] of Object.entries(provided ?? {})) {
+    if (k.startsWith("context.")) continue;
+    out[k] = v;
+  }
   for (const a of declared ?? []) {
     if (out[a.name] === undefined || out[a.name] === "") {
       if (a.default !== undefined) out[a.name] = a.default;
@@ -119,11 +123,14 @@ async function fetchConfiguredUrl(
 
 function formatContextBody(raw: string, asJson: boolean, maxBytes: number): string {
   let text = raw;
-  if (Buffer.byteLength(text, "utf8") > maxBytes) {
-    const buf = Buffer.from(text, "utf8").subarray(0, maxBytes);
-    let end = buf.length;
-    while (end > 0 && (buf[end - 1]! & 0xc0) === 0x80) end--;
-    text = buf.subarray(0, end).toString("utf8") + "\n… [truncated]";
+  const full = Buffer.from(text, "utf8");
+  if (full.length > maxBytes) {
+    let end = maxBytes;
+    if ((full[end]! & 0xc0) === 0x80) {
+      while (end > 0 && (full[end - 1]! & 0xc0) === 0x80) end--;
+      if (end > 0) end--;
+    }
+    text = full.subarray(0, end).toString("utf8") + "\n… [truncated]";
   }
   if (!asJson) return text;
   try {
@@ -165,8 +172,22 @@ function renderContextTemplate(
   });
 }
 
-const encodeUrlPart = (v: string): string => encodeURIComponent(v);
+const encodeUrlPart = (v: string): string => {
+  if (v === "." || v === "..") {
+    throw new Error(`Prompt argument value "${v}" is not allowed in context URLs`);
+  }
+  return encodeURIComponent(v);
+};
 const encodeHeaderOrBody = (v: string): string => v.replace(/[\r\n\0]/g, "");
+
+function redactSecrets(text: string, secrets: readonly string[]): string {
+  let out = text;
+  const sorted = [...new Set(secrets)].filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
+  for (const s of sorted) {
+    if (out.includes(s)) out = out.split(s).join("[redacted]");
+  }
+  return out;
+}
 
 async function fetchContext(
   ctx: SkillPromptContext,
@@ -179,10 +200,14 @@ async function fetchContext(
   const method = (ctx.method ?? "GET").toUpperCase();
   assertArgsHaveNoTemplates(argVars);
   // The URL must have an admin-fixed scheme and host; arguments only fill path/query values.
-  if (!/^https?:\/\/[^{}$]/i.test(ctx.url)) {
+  if (!/^https?:\/\/[^/{}$]+(?:\/|$)/i.test(ctx.url)) {
     throw new Error(`Context "${ctx.name}" URL must start with a literal http(s):// host`);
   }
+  const templateOrigin = new URL(ctx.url.replace(/\{\{.*?\}\}|\$\{.*?\}/g, "x")).origin;
   const url = renderContextTemplate(ctx.url, argVars, opts.secrets, usedSecrets, encodeUrlPart);
+  if (new URL(url).origin !== templateOrigin) {
+    throw new Error(`Context "${ctx.name}" rendered URL origin does not match configured host`);
+  }
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(ctx.headers ?? {})) {
     headers[k] = renderContextTemplate(v, argVars, opts.secrets, usedSecrets, encodeHeaderOrBody);
@@ -211,7 +236,7 @@ async function fetchContext(
  */
 export async function composePrompt(opts: ComposePromptOptions): Promise<ComposePromptResult> {
   const args = resolvePromptArgs(opts.config.prompt?.arguments, opts.args);
-  const vars: Record<string, string> = { ...args };
+  const vars = Object.assign(Object.create(null) as Record<string, string>, args);
   const contextKeys: string[] = [];
   const secretValues: string[] = [];
 
@@ -221,10 +246,11 @@ export async function composePrompt(opts: ComposePromptOptions): Promise<Compose
       const value = await fetchContext(ctx, args, opts, secretValues);
       vars[`context.${ctx.name}`] = value;
     } catch (err) {
+      const safeMsg = redactSecrets((err as Error).message, secretValues);
       if (ctx.optional) {
-        vars[`context.${ctx.name}`] = `(unavailable: ${(err as Error).message})`;
+        vars[`context.${ctx.name}`] = `(unavailable: ${safeMsg})`;
       } else {
-        throw err;
+        throw new Error(safeMsg);
       }
     }
   }

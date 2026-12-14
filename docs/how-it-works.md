@@ -45,6 +45,7 @@ The agent sees these instead of every server's tools and every skill's body:
 | `activate_server` / `deactivate_server` | Start or stop a server |
 | `describe_tool` | Fetch one tool's schema, or TypeScript stubs for a server's tool-chain tools |
 | `call_tool` | Call one tool on a server |
+| `get_result` | Page or project fields from a large result handle returned by `call_tool` / `run_chain` |
 | `run_chain` | Run a short script that chains opted-in tools; only its logs and return value come back |
 | `list_active_servers` | Show what's running in this session |
 | `discover_skill` | Find the right skill for a task |
@@ -52,7 +53,7 @@ The agent sees these instead of every server's tools and every skill's body:
 | `read_skill_file` | Read a file bundled with a skill (templates, scripts, references) |
 | `connect_server` / `disconnect_server` | Gateway only: attach or remove credentials |
 
-Ten are listed in stdio mode; the gateway adds `connect_server` / `disconnect_server`.
+Eleven are listed in stdio mode; the gateway adds `connect_server` / `disconnect_server` (13 total).
 
 ### Using a server
 
