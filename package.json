@@ -48,7 +48,7 @@
         "@modelcontextprotocol/sdk": "^1.32.2",
         "js-tiktoken": "^1.0.21",
         "jsonpath-plus": "^11.2.2",
-        "parse5": "^8.1.0",
+        "parse5": "^8.1.1",
         "quickjs-emscripten": "^0.32.0",
         "turndown": "^7.2.4",
         "turndown-plugin-gfm": "^1.0.2",
